@@ -30,6 +30,7 @@ pub mod peer;
 pub mod peer_scoring;
 pub mod peer_store;
 pub mod propagation;
+pub mod quic_transport;
 pub mod sync;
 pub mod transport;
 
@@ -59,5 +60,11 @@ pub use peer::{PeerEntry, PeerRegistry, PeerState};
 pub use peer_scoring::{PeerMisbehavior, PeerScorer};
 pub use peer_store::{PeerStore, PeerStoreSnapshot, PEER_STORE_DOMAIN};
 pub use propagation::PropagationPolicy;
+pub use quic_transport::{
+    bind_quic_endpoint, build_quic_client_config, build_quic_server_config, cert_der_hash,
+    quic_client_handshake, quic_recv_envelope, quic_send_envelope, quic_server_handshake,
+    remote_cert_hash, AllowedCertSet, QuicPeerCert, TlsCertBinding, NEXUS_QUIC_ALPN,
+    TLS_CERT_BINDING_DOMAIN, TLS_CERT_HASH_DOMAIN,
+};
 pub use sync::SyncBuffer;
 pub use transport::{client_handshake, recv_envelope, send_envelope, server_handshake};

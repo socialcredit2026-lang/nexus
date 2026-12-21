@@ -1,0 +1,188 @@
+//! Step 5 integration tests: QUIC + mutual TLS 1.3 (`quinn` + `rustls` + `rcgen`).
+//!
+//! Verifies:
+//!   - Mutual TLS 1.3 encrypted QUIC connection + `TlsCertBinding` + full-transcript
+//!     NEXUS handshake + canonical framed `SignedEnvelope` exchange.
+//!   - Unauthorized TLS certificate rejected during QUIC/mTLS handshake.
+//!   - Revoked TLS certificate rejected immediately after revocation.
+//!   - Cross-epoch application handshake over valid QUIC tunnel rejected.
+//!   - `TlsCertBinding` mismatch (valid TLS cert swapped onto another PeerId) rejected.
+//!   - Reconnection after disconnect preserves revocations in `PeerStore`.
+
+use crypto::{keypair_from_seed, PublicKeyBytes};
+use networking::{
+    bind_quic_endpoint, quic_client_handshake, quic_recv_envelope, quic_send_envelope,
+    quic_server_handshake, AllowedCertSet, NetworkError, NetworkMessageKind, PeerIdentity,
+    PeerStore, QuicPeerCert, SignedEnvelope, TlsCertBinding, ValidatorLink,
+};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn addr_any() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+#[tokio::test]
+async fn quic_mtls13_valid_handshake_and_encrypted_envelope_exchange() {
+    let (v1_sk, v1_pk) = keypair_from_seed([11u8; 32]);
+    let (v2_sk, v2_pk) = keypair_from_seed([12u8; 32]);
+    let p1 = PeerIdentity::from_seed([201u8; 32]);
+    let p1_id = p1.peer_id;
+    let p2 = PeerIdentity::from_seed([202u8; 32]);
+    let l1 = ValidatorLink::create("V1", &v1_sk, v1_pk, &p1, 0).unwrap();
+    let l2 = ValidatorLink::create("V2", &v2_sk, v2_pk, &p2, 0).unwrap();
+    let mut auth = BTreeMap::<String, PublicKeyBytes>::new();
+    auth.insert("V1".into(), v1_pk);
+    auth.insert("V2".into(), v2_pk);
+
+    let cert1 = QuicPeerCert::generate_self_signed("v1.nexus.local").unwrap();
+    let cert2 = QuicPeerCert::generate_self_signed("v2.nexus.local").unwrap();
+    let allowed = AllowedCertSet::new([cert1.cert_hash, cert2.cert_hash]);
+
+    let ep_server = bind_quic_endpoint(addr_any(), &cert1, &allowed).unwrap();
+    let server_addr = ep_server.local_addr().unwrap();
+    let ep_client = bind_quic_endpoint(addr_any(), &cert2, &allowed).unwrap();
+
+    let s_auth = auth.clone();
+    let s_link = l1.clone();
+    let timeout = Duration::from_secs(3);
+
+    let srv = tokio::spawn(async move {
+        let incoming = ep_server.accept().await.expect("accept QUIC");
+        let conn = incoming.await.expect("complete mTLS 1.3");
+        let (mut send, mut recv) = conn.accept_bi().await.expect("accept bi stream");
+        let (remote_pid, remote_link) =
+            quic_server_handshake(&conn, &mut send, &mut recv, &p1, &s_link, &cert1, 0, &s_auth, timeout)
+                .await
+                .unwrap();
+        let env = quic_recv_envelope(&mut recv, 0).await.unwrap();
+        (remote_pid, remote_link.payload.validator_id, env.payload.payload_bytes)
+    });
+
+    let conn = ep_client
+        .connect(server_addr, "v1.nexus.local")
+        .unwrap()
+        .await
+        .expect("client QUIC connect");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bi stream");
+    let (srv_pid, srv_link) =
+        quic_client_handshake(&conn, &mut send, &mut recv, &p2, &l2, &cert2, 0, &auth, timeout)
+            .await
+            .unwrap();
+    assert_eq!(srv_link.payload.validator_id, "V1");
+
+    let env = SignedEnvelope::sign(
+        &p2,
+        0,
+        1,
+        1_797_786_000,
+        NetworkMessageKind::Vote,
+        b"quic-tls13-encrypted-vote".to_vec(),
+    )
+    .unwrap();
+    quic_send_envelope(&mut send, &env).await.unwrap();
+    let _ = send.finish();
+
+    let (got_pid, got_vid, got_bytes) = srv.await.unwrap();
+    assert_eq!(got_pid, p2.peer_id);
+    assert_eq!(got_vid, "V2");
+    assert_eq!(got_bytes, b"quic-tls13-encrypted-vote");
+    assert_eq!(srv_pid, p1_id);
+}
+
+#[tokio::test]
+async fn quic_rejects_unauthorized_and_revoked_certs_and_cross_epoch() {
+    let (v1_sk, v1_pk) = keypair_from_seed([11u8; 32]);
+    let (v2_sk, v2_pk) = keypair_from_seed([12u8; 32]);
+    let p1 = PeerIdentity::from_seed([201u8; 32]);
+    let p1_id = p1.peer_id;
+    let p2 = PeerIdentity::from_seed([202u8; 32]);
+    let l1 = ValidatorLink::create("V1", &v1_sk, v1_pk, &p1, 0).unwrap();
+    let l2_e0 = ValidatorLink::create("V2", &v2_sk, v2_pk, &p2, 0).unwrap();
+    let l2_e1 = ValidatorLink::create("V2", &v2_sk, v2_pk, &p2, 1).unwrap();
+    let mut auth = BTreeMap::<String, PublicKeyBytes>::new();
+    auth.insert("V1".into(), v1_pk);
+    auth.insert("V2".into(), v2_pk);
+
+    let cert1 = QuicPeerCert::generate_self_signed("v1.nexus.local").unwrap();
+    let cert1_hash = cert1.cert_hash;
+    let cert2 = QuicPeerCert::generate_self_signed("v2.nexus.local").unwrap();
+    let cert_rogue = QuicPeerCert::generate_self_signed("rogue.nexus.local").unwrap();
+
+    // Server initially trusts cert1 and cert2, NOT cert_rogue.
+    let server_allowed = AllowedCertSet::new([cert1.cert_hash, cert2.cert_hash]);
+    let rogue_allowed = AllowedCertSet::new([cert1.cert_hash, cert_rogue.cert_hash]);
+
+    let ep_server = bind_quic_endpoint(addr_any(), &cert1, &server_allowed).unwrap();
+    let server_addr = ep_server.local_addr().unwrap();
+    let ep_rogue = bind_quic_endpoint(addr_any(), &cert_rogue, &rogue_allowed).unwrap();
+    let ep_v2 = bind_quic_endpoint(addr_any(), &cert2, &server_allowed).unwrap();
+
+    // 1. Unauthorized TLS certificate MUST fail QUIC/mTLS handshake.
+    let rogue_conn_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        ep_rogue.connect(server_addr, "v1.nexus.local").unwrap(),
+    )
+    .await;
+    assert!(
+        !matches!(rogue_conn_res, Ok(Ok(_))),
+        "unauthorized TLS cert must not complete mTLS 1.3 handshake"
+    );
+
+    // 2. Revoking cert2 immediately blocks subsequent QUIC reconnects.
+    server_allowed.revoke(&cert2.cert_hash);
+    let revoked_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        ep_v2.connect(server_addr, "v1.nexus.local").unwrap(),
+    )
+    .await;
+    assert!(
+        !matches!(revoked_res, Ok(Ok(_))),
+        "revoked TLS cert must not reconnect"
+    );
+
+    // 3. Re-allow cert2 on a fresh endpoint for cross-epoch NEXUS handshake test -> EpochMismatch.
+    let ep_server2 = bind_quic_endpoint(addr_any(), &cert1, &server_allowed).unwrap();
+    let server2_addr = ep_server2.local_addr().unwrap();
+    server_allowed.allow(cert2.cert_hash);
+    let s_auth = auth.clone();
+    let srv = tokio::spawn(async move {
+        let incoming = ep_server2.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        quic_server_handshake(&conn, &mut send, &mut recv, &p1, &l1, &cert1, 0, &s_auth, Duration::from_secs(2)).await
+    });
+    let conn = ep_v2.connect(server2_addr, "v1.nexus.local").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let _ = quic_client_handshake(&conn, &mut send, &mut recv, &p2, &l2_e1, &cert2, 1, &auth, Duration::from_secs(2)).await;
+    assert!(matches!(
+        srv.await.unwrap(),
+        Err(NetworkError::EpochMismatch { got: 1, expected: 0 })
+    ));
+
+    // 4. TlsCertBinding rejects certificate substitution onto another PeerId.
+    let binding_v2 = TlsCertBinding::sign(&p2, 0, cert2.cert_hash).unwrap();
+    binding_v2.verify(p2.peer_id, 0, &cert2.cert_hash).unwrap();
+    assert!(binding_v2.verify(p2.peer_id, 0, &cert1_hash).is_err());
+    assert!(binding_v2.verify(p1_id, 0, &cert2.cert_hash).is_err());
+
+    // 5. Persistent PeerStore revocation survives restart.
+    let db_path = std::env::temp_dir().join(format!("nexus_quic_rev_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let p2_new = PeerIdentity::from_seed([212u8; 32]);
+    let l2_new = ValidatorLink::create("V2", &v2_sk, v2_pk, &p2_new, 0).unwrap();
+    {
+        let (mut store, _) = PeerStore::open_or_init(&db_path, 0, auth.clone()).unwrap();
+        store.register_or_rotate(&l2_e0, 0).unwrap();
+        store.register_or_rotate(&l2_new, 1).unwrap();
+    }
+    {
+        let (mut reopened, snap) = PeerStore::open_or_init(&db_path, 0, auth).unwrap();
+        assert!(snap.revoked_peers.contains(&p2.peer_id));
+        assert_eq!(reopened.register_or_rotate(&l2_e0, 2), Err(NetworkError::RevokedPeer));
+    }
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
