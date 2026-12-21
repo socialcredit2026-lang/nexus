@@ -28,6 +28,10 @@ pub enum ProofError {
     CommitteeHashMismatch,
     #[error("churn bound exceeded: replaced {replaced}, max {max_churn}")]
     ChurnExceeded { replaced: usize, max_churn: usize },
+    #[error("duplicate public key across distinct validator IDs in eligible set")]
+    DuplicatePublicKey,
+    #[error("election result metadata mismatch (replaced_seats)")]
+    ResultMetadataMismatch,
 }
 
 /// Complete, independently verifiable election proof for `prev_committee.epoch_id -> target_epoch`.
@@ -59,6 +63,14 @@ pub fn verify_election_proof(
             expected: prev_committee.epoch_id.saturating_add(1),
             got: proof.target_epoch,
         });
+    }
+
+    // Reject equivalent identities (two distinct validator IDs sharing one public key).
+    let mut seen_pks = BTreeSet::new();
+    for pk in proof.eligible_candidates.values() {
+        if !seen_pks.insert(*pk) {
+            return Err(ProofError::DuplicatePublicKey);
+        }
     }
 
     let mut disqualified = BTreeSet::new();
@@ -107,6 +119,9 @@ pub fn verify_election_proof(
         || recomputed_result.elected_committee != proof.result.elected_committee
     {
         return Err(ProofError::CommitteeHashMismatch);
+    }
+    if recomputed_result.replaced_seats != proof.result.replaced_seats {
+        return Err(ProofError::ResultMetadataMismatch);
     }
 
     Ok(())

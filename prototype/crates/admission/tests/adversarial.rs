@@ -282,3 +282,134 @@ fn equivocation_evidence_disqualifies_offender_and_respects_churn_bound() {
     eligible.insert("V6".into(), pk6);
     assert!(elect_committee(&prev, &eligible, &disq, &[0x42; 32]).is_err());
 }
+
+#[test]
+fn cutoff_immutability_and_duplicate_pubkey_rejected() {
+    let prev_keys = make_keys(&[11, 12, 13, 14]);
+    let prev_members: BTreeMap<_, _> = prev_keys.iter().map(|(id, _, pk)| (id.clone(), *pk)).collect();
+    let prev = CommitteeConfig::new(0, prev_members.clone(), 1).unwrap();
+
+    // Candidate with invalid effective_epoch (skips delay / wrong target epoch) rejected.
+    let (cand_sk, cand_pk) = keypair_from_seed([97; 32]);
+    let bad_reg = CandidateRegistration::sign(
+        CandidatePayload {
+            validator_id: "V5".into(),
+            public_key: cand_pk,
+            registration_epoch: 1,
+            effective_epoch: 1,
+            admission_proof_hash: [0x77; 32],
+        },
+        &cand_sk,
+    )
+    .unwrap();
+    assert!(bad_reg.verify(1).is_err());
+    assert!(bad_reg.verify(2).is_err());
+
+    // Modifying eligible_candidates AFTER proof creation breaks eligible_set_root.
+    let mut eligible = prev_members.clone();
+    eligible.insert("V5".into(), cand_pk);
+    let proof = build_valid_proof(&prev, &prev_keys, &eligible, vec![]);
+    let mut post_cutoff_tampered = proof.clone();
+    let (_, pk6) = keypair_from_seed([98; 32]);
+    post_cutoff_tampered.eligible_candidates.insert("V6".into(), pk6);
+    assert!(verify_election_proof(&post_cutoff_tampered, &prev, 1).is_err());
+
+    // Two distinct validator IDs sharing the SAME public key MUST be rejected.
+    let mut dup_pk_eligible = prev_members;
+    dup_pk_eligible.insert("V5_ALIAS".into(), prev_keys[0].2);
+    let dup_proof = build_valid_proof(&prev, &prev_keys, &dup_pk_eligible, vec![]);
+    assert!(matches!(
+        verify_election_proof(&dup_proof, &prev, 1),
+        Err(admission::proof::ProofError::DuplicatePublicKey)
+    ));
+}
+
+#[test]
+fn cross_epoch_seed_messages_and_order_independent_fallback() {
+    let prev_keys = make_keys(&[11, 12, 13, 14]);
+    let prev_members: BTreeMap<_, _> = prev_keys.iter().map(|(id, _, pk)| (id.clone(), *pk)).collect();
+    let e_root = eligible_set_root(0, &prev_members).unwrap();
+    let prev_seed = [0x10u8; 32];
+
+    let ent = [[0xC1; 32], [0xC2; 32], [0xC3; 32]];
+    let commits: Vec<SeedCommit> = prev_keys[..3]
+        .iter()
+        .zip(ent.iter())
+        .map(|((id, sk, _), e)| SeedCommit::sign(0, id.clone(), e, sk).unwrap())
+        .collect();
+
+    // Cross-epoch commit MUST be rejected outright.
+    let mut bad_commits = commits.clone();
+    bad_commits[0] = SeedCommit::sign(9, "V1", &ent[0], &prev_keys[0].1).unwrap();
+    assert!(derive_epoch_seed(0, &e_root, &prev_seed, &prev_members, &bad_commits, &[]).is_err());
+
+    // Cross-epoch reveal is excluded deterministically (treated as missing).
+    let wrong_epoch_reveal = SeedReveal::sign(9, "V1", ent[0], &prev_keys[0].1).unwrap();
+    let good_reveal_2 = SeedReveal::sign(0, "V2", ent[1], &prev_keys[1].1).unwrap();
+
+    let out_a = derive_epoch_seed(
+        0,
+        &e_root,
+        &prev_seed,
+        &prev_members,
+        &commits,
+        &[wrong_epoch_reveal.clone(), good_reveal_2.clone()],
+    )
+    .unwrap();
+    // Same commits & reveals in REVERSED order MUST produce identical SeedOutcome.
+    let mut rev_commits = commits.clone();
+    rev_commits.reverse();
+    let out_b = derive_epoch_seed(
+        0,
+        &e_root,
+        &prev_seed,
+        &prev_members,
+        &rev_commits,
+        &[good_reveal_2, wrong_epoch_reveal],
+    )
+    .unwrap();
+    assert_eq!(out_a, out_b);
+    assert!(out_a.used_fallback);
+    assert_eq!(
+        out_a.missing_or_invalid_reveals,
+        vec!["V1".to_string(), "V3".to_string()]
+    );
+}
+
+#[test]
+fn proof_completeness_and_verifier_order_independence() {
+    let prev_keys = make_keys(&[11, 12, 13, 14]);
+    let prev_members: BTreeMap<_, _> = prev_keys.iter().map(|(id, _, pk)| (id.clone(), *pk)).collect();
+    let prev = CommitteeConfig::new(0, prev_members.clone(), 1).unwrap();
+    let (_, pk5) = keypair_from_seed([99; 32]);
+    let mut eligible = prev_members;
+    eligible.insert("V5".into(), pk5);
+
+    let proof = build_valid_proof(&prev, &prev_keys, &eligible, vec![]);
+
+    // 1. Removing a seed commit MUST fail verification.
+    let mut missing_commit = proof.clone();
+    missing_commit.seed_commits.pop();
+    assert!(verify_election_proof(&missing_commit, &prev, 1).is_err());
+
+    // 2. Tampering `used_fallback` MUST fail verification.
+    let mut bad_flag = proof.clone();
+    bad_flag.seed_outcome.used_fallback = true;
+    assert!(verify_election_proof(&bad_flag, &prev, 1).is_err());
+
+    // 3. Tampering `replaced_seats` MUST fail verification.
+    let mut bad_seats = proof.clone();
+    bad_seats.result.replaced_seats = bad_seats.result.replaced_seats.saturating_add(1);
+    assert!(matches!(
+        verify_election_proof(&bad_seats, &prev, 1),
+        Err(admission::proof::ProofError::ResultMetadataMismatch)
+    ));
+
+    // 4. Reordering commits & reveals yields identical verified committee_hash.
+    let mut shuffled = proof.clone();
+    shuffled.seed_commits.reverse();
+    shuffled.seed_reveals.reverse();
+    verify_election_proof(&proof, &prev, 1).unwrap();
+    verify_election_proof(&shuffled, &prev, 1).unwrap();
+    assert_eq!(proof.result.committee_hash, shuffled.result.committee_hash);
+}
