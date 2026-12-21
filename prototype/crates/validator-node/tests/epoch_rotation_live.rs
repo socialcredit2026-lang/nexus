@@ -401,6 +401,26 @@ async fn live_4_process_runtime_epoch_rotation() {
             .unwrap();
     assert_eq!(s_v1_e2, 200, "V1 transition 1->2 failed: {r_v1_e2}");
 
+    // Storage–runtime coherence check: send a FAILED transition (wrong target committee hash / stale from_epoch)
+    // to V1 and confirm runtime in-memory state does NOT advance.
+    let bad_trans_body = serde_json::json!({
+        "etc": etc, // stale 0->1 ETC
+        "to_committee_keys": e1_keys
+    })
+    .to_string();
+    let (bad_s, _) =
+        http_req(&nodes[0].addr, "POST", "/epoch/transition", Some(&bad_trans_body), false)
+            .await
+            .unwrap();
+    assert_eq!(bad_s, 409, "stale transition must fail with 409 Conflict");
+    let (v1_hs, v1_hb) = http_req(&nodes[0].addr, "GET", "/health", None, false)
+        .await
+        .unwrap();
+    assert_eq!(v1_hs, 200);
+    let v1_hv: serde_json::Value = serde_json::from_str(&v1_hb).unwrap();
+    assert_eq!(v1_hv["epoch_id"], 2);
+    assert_eq!(v1_hv["committee_hash"], expected_e2_hash);
+
     // V4 pulls full history (length 2) from V1 and applies ETC(1->2).
     let (h2_status, h2_body) = http_req(&nodes[0].addr, "GET", "/epoch/history", None, false)
         .await

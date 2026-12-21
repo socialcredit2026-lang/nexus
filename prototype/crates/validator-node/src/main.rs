@@ -1371,6 +1371,13 @@ async fn main() {
     };
 
     let store = SqliteStore::open(&db_path).expect("open validator db");
+    // Verify structural DB integrity and contiguous epoch_history chain on EVERY startup.
+    store
+        .verify_integrity()
+        .expect("SQLite PRAGMA integrity_check failed on startup");
+    store
+        .verify_epoch_history_chain()
+        .expect("epoch_history chain integrity check failed on startup");
     // Enforce epoch persistence consistency: refuse to start if stored epoch differs
     // from NEXUS_EPOCH without an explicit epoch transition procedure.
     match store.load_consensus_meta::<u64>("epoch_id").expect("load epoch_id") {

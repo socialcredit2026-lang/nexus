@@ -382,6 +382,15 @@ fn historical_qc_and_etc_chain_verified_across_four_epochs() {
 
     assert_eq!(store.load_epoch_id().unwrap(), 3);
     assert_eq!(store.verify_epoch_history_chain().unwrap(), 3);
+    store.verify_integrity().unwrap();
+    store.checkpoint_wal_full().unwrap();
+    drop(store);
+
+    // Verify structural integrity AND application epoch_history invariants AFTER reopening from disk.
+    let reopened = SqliteStore::open(&path).unwrap();
+    reopened.verify_integrity().unwrap();
+    assert_eq!(reopened.load_epoch_id().unwrap(), 3);
+    assert_eq!(reopened.verify_epoch_history_chain().unwrap(), 3);
 
     // Build a 4-version QC chain spanning epochs 0 -> 1 -> 2 -> 3.
     let qc0 = sign_qc(11, 0, "wallet:agent-A", 1, 0, [0xA0; 32], [0xB0; 32], None);
