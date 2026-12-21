@@ -964,6 +964,21 @@ async fn main() {
     };
 
     let store = SqliteStore::open(&db_path).expect("open validator db");
+    // Enforce epoch persistence consistency: refuse to start if stored epoch differs
+    // from NEXUS_EPOCH without an explicit epoch transition procedure.
+    match store.load_consensus_meta::<u64>("epoch_id").expect("load epoch_id") {
+        Some(stored_epoch) if stored_epoch != epoch_id => {
+            panic!(
+                "EPOCH MISMATCH on startup: SQLite stores epoch {stored_epoch}, but node started with epoch {epoch_id}. Explicit epoch transition required."
+            );
+        }
+        Some(_) => {}
+        None => {
+            store
+                .save_consensus_meta("epoch_id", &epoch_id)
+                .expect("persist initial epoch_id");
+        }
+    }
     let mut wallets = genesis_wallets();
     for (oid, default_obj) in wallets.iter_mut() {
         match store.load_object(oid).expect("load wallet") {

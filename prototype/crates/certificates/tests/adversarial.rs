@@ -444,3 +444,91 @@ fn qc_tc_and_proposal_reject_cross_epoch_replay_even_with_same_keys() {
         Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
     ));
 }
+
+#[test]
+fn epoch_transition_certificate_enforces_consecutive_and_committee_hash() {
+    use certificates::{
+        committee_hash, verify_epoch_transition_certificate, verify_qc_chain_with_epochs,
+        EpochTransitionCertificate,
+    };
+
+    let (nodes_e0, keys_e0) = committee();
+    let mut keys_e1 = BTreeMap::new();
+    let mut nodes_e1 = Vec::new();
+    for i in 0..4 {
+        let id = format!("V{}", i + 1);
+        let node = ValidatorNode::new(&id, [70u8 + i as u8; 32]);
+        keys_e1.insert(id, node.public_key);
+        nodes_e1.push(node);
+    }
+
+    let hash_e0 = committee_hash(&keys_e0).unwrap();
+    let hash_e1 = committee_hash(&keys_e1).unwrap();
+    assert_ne!(hash_e0, hash_e1);
+
+    let v0 = nodes_e0[0].sign_epoch_transition(0, hash_e0, hash_e1).unwrap();
+    let v1 = nodes_e0[1].sign_epoch_transition(0, hash_e0, hash_e1).unwrap();
+    let v2 = nodes_e0[2].sign_epoch_transition(0, hash_e0, hash_e1).unwrap();
+
+    let valid_etc = EpochTransitionCertificate {
+        payload: v0.payload.clone(),
+        committee_size: 4,
+        quorum_threshold: 3,
+        votes: vec![v0.clone(), v1.clone(), v2.clone()],
+    };
+    assert!(verify_epoch_transition_certificate(&valid_etc, &keys_e0, &keys_e1).is_ok());
+
+    // Tampered target committee hash MUST fail.
+    let mut bad_target_keys = keys_e1.clone();
+    bad_target_keys.insert("V4".into(), [0xEE; 32]);
+    assert!(verify_epoch_transition_certificate(&valid_etc, &keys_e0, &bad_target_keys).is_err());
+
+    // Jump 0 -> 2 MUST fail.
+    let mut jump_etc = valid_etc.clone();
+    jump_etc.payload.to_epoch = 2;
+    assert!(matches!(
+        verify_epoch_transition_certificate(&jump_etc, &keys_e0, &keys_e1),
+        Err(CertificateError::EpochMismatch { declared: 2, expected: 1 })
+    ));
+
+    // QC chain jump 0 -> 2 MUST fail.
+    let mut epochs = BTreeMap::new();
+    epochs.insert(0u64, keys_e0);
+    epochs.insert(2u64, keys_e1.clone());
+    let qc1 = sign_qc(&nodes_e0, &[0, 1, 2], "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32]);
+    let p2 = VotePayload {
+        epoch_id: 2,
+        object_id: "wallet:agent-A".into(),
+        state_version: 2,
+        round: 1,
+        event_id: [0xCC; 32],
+        next_state_commitment: [0x33; 32],
+        parent_qc_commitment: Some(qc1.commitment().unwrap()),
+        dest_object_id: None,
+        dest_state_version: None,
+        dest_next_state_commitment: None,
+    };
+    let b2 = encode_canonical(&p2).unwrap();
+    let qc2 = QuorumCertificate {
+        epoch_id: 2,
+        payload: p2.clone(),
+        quorum_threshold: 3,
+        committee_size: 4,
+        votes: [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let (sk, pk) = keypair_from_seed([70u8 + i as u8; 32]);
+                Vote {
+                    validator_id: nodes_e1[i].id.clone(),
+                    validator_public_key: pk,
+                    payload: p2.clone(),
+                    signature: sign_domain(&sk, VOTE_DOMAIN, &b2).to_vec(),
+                }
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        verify_qc_chain_with_epochs(&[(qc1, 0), (qc2, 2)], &epochs, "wallet:agent-A"),
+        Err(CertificateError::EpochMismatch { declared: 2, expected: 1 })
+    ));
+}

@@ -14,6 +14,47 @@ pub const VOTE_DOMAIN: &str = "NEXUS:VOTE:v1";
 pub const TIMEOUT_DOMAIN: &str = "NEXUS:TIMEOUT:v1";
 pub const PROPOSAL_DOMAIN: &str = "NEXUS:PROPOSAL:v1";
 pub const QC_DOMAIN: &str = "NEXUS:QC:v1";
+pub const COMMITTEE_DOMAIN: &str = "NEXUS:COMMITTEE:v1";
+pub const EPOCH_TRANSITION_DOMAIN: &str = "NEXUS:EPOCH_TRANSITION:v1";
+
+/// Compute a canonical domain-separated hash binding committee membership,
+/// validator public keys, size `n`, and trusted quorum `q = 2f + 1`.
+pub fn committee_hash(
+    committee_keys: &BTreeMap<String, PublicKeyBytes>,
+) -> Result<Digest, CertificateError> {
+    let n = committee_keys.len();
+    let q = trusted_quorum(n)?;
+    let entries: Vec<(&String, &PublicKeyBytes)> = committee_keys.iter().collect();
+    let bytes = encode_canonical(&(n as u64, q as u64, entries))
+        .map_err(|e| CertificateError::Encoding(e.to_string()))?;
+    Ok(crypto::domain_hash(COMMITTEE_DOMAIN, &bytes))
+}
+
+/// Payload signed by a quorum of `from_epoch` validators to authorize
+/// rotating to `to_epoch = from_epoch + 1` with `to_committee_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochTransitionPayload {
+    pub from_epoch: u64,
+    pub to_epoch: u64,
+    pub from_committee_hash: Digest,
+    pub to_committee_hash: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochTransitionVote {
+    pub validator_id: String,
+    pub validator_public_key: PublicKeyBytes,
+    pub payload: EpochTransitionPayload,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochTransitionCertificate {
+    pub payload: EpochTransitionPayload,
+    pub committee_size: usize,
+    pub quorum_threshold: usize,
+    pub votes: Vec<EpochTransitionVote>,
+}
 
 /// Compact reference to a validator's highest uncommitted local vote lock,
 /// reported in `TimeoutVote` (prevents TLC Bug #1: missing lock in timeout).
@@ -346,6 +387,30 @@ impl ValidatorNode {
         let bytes = encode_canonical(&payload).map_err(|e| CertificateError::Encoding(e.to_string()))?;
         let sig: SignatureBytes = sign_domain(&self.signing_key, PROPOSAL_DOMAIN, &bytes);
         Ok(SignedProposal {
+            payload,
+            signature: sig.to_vec(),
+        })
+    }
+
+    /// Sign an epoch transition vote authorizing `from_epoch -> from_epoch + 1`.
+    pub fn sign_epoch_transition(
+        &self,
+        from_epoch: u64,
+        from_committee_hash: Digest,
+        to_committee_hash: Digest,
+    ) -> Result<EpochTransitionVote, CertificateError> {
+        let payload = EpochTransitionPayload {
+            from_epoch,
+            to_epoch: from_epoch.saturating_add(1),
+            from_committee_hash,
+            to_committee_hash,
+        };
+        let bytes =
+            encode_canonical(&payload).map_err(|e| CertificateError::Encoding(e.to_string()))?;
+        let sig: SignatureBytes = sign_domain(&self.signing_key, EPOCH_TRANSITION_DOMAIN, &bytes);
+        Ok(EpochTransitionVote {
+            validator_id: self.id.clone(),
+            validator_public_key: self.public_key,
             payload,
             signature: sig.to_vec(),
         })
@@ -756,6 +821,73 @@ pub fn verify_timeout_certificate(
     Ok(())
 }
 
+/// Verify an `EpochTransitionCertificate` authorizing rotation from `from_epoch`
+/// to `to_epoch = from_epoch + 1` with explicit `committee_hash` bindings.
+/// Rejects epoch jumps (e.g. 1 -> 3), mismatched committee hashes, and forged thresholds.
+pub fn verify_epoch_transition_certificate(
+    etc: &EpochTransitionCertificate,
+    from_committee_keys: &BTreeMap<String, PublicKeyBytes>,
+    to_committee_keys: &BTreeMap<String, PublicKeyBytes>,
+) -> Result<(), CertificateError> {
+    if etc.payload.to_epoch != etc.payload.from_epoch.saturating_add(1) {
+        return Err(CertificateError::EpochMismatch {
+            declared: etc.payload.to_epoch,
+            expected: etc.payload.from_epoch.saturating_add(1),
+        });
+    }
+    let expected_from_hash = committee_hash(from_committee_keys)?;
+    let expected_to_hash = committee_hash(to_committee_keys)?;
+    if etc.payload.from_committee_hash != expected_from_hash
+        || etc.payload.to_committee_hash != expected_to_hash
+    {
+        return Err(CertificateError::PayloadMismatch);
+    }
+
+    let trusted_n = from_committee_keys.len();
+    let trusted_q = trusted_quorum(trusted_n)?;
+    if etc.committee_size != trusted_n {
+        return Err(CertificateError::CommitteeSizeMismatch {
+            declared: etc.committee_size,
+            trusted: trusted_n,
+        });
+    }
+    if etc.quorum_threshold != trusted_q {
+        return Err(CertificateError::QuorumThresholdMismatch {
+            declared: etc.quorum_threshold,
+            trusted: trusted_q,
+        });
+    }
+    if etc.votes.len() < trusted_q {
+        return Err(CertificateError::InsufficientQuorum {
+            got: etc.votes.len(),
+            needed: trusted_q,
+        });
+    }
+
+    let bytes =
+        encode_canonical(&etc.payload).map_err(|e| CertificateError::Encoding(e.to_string()))?;
+    let mut seen = BTreeSet::new();
+    for vote in &etc.votes {
+        let Some(expected_pk) = from_committee_keys.get(&vote.validator_id) else {
+            return Err(CertificateError::UnknownValidator(vote.validator_id.clone()));
+        };
+        if !seen.insert(vote.validator_id.clone()) {
+            return Err(CertificateError::DuplicateVote(vote.validator_id.clone()));
+        }
+        if vote.payload != etc.payload {
+            return Err(CertificateError::PayloadMismatch);
+        }
+        let sig_bytes: SignatureBytes = vote
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| CertificateError::InvalidVoteSignature(vote.validator_id.clone()))?;
+        verify_domain(expected_pk, EPOCH_TRANSITION_DOMAIN, &bytes, &sig_bytes)
+            .map_err(|_| CertificateError::InvalidVoteSignature(vote.validator_id.clone()))?;
+    }
+    Ok(())
+}
+
 /// Verify an entire chain of QCs recursively back to genesis (`state_version == 1`,
 /// `parent_qc_commitment == None`), validating every QC cryptographically against the
 /// authorized committee keys for its declared epoch.
@@ -787,10 +919,10 @@ pub fn verify_qc_chain_with_epochs(
     for pair in chain.windows(2) {
         let (parent_qc, parent_epoch) = &pair[0];
         let (child_qc, child_epoch) = &pair[1];
-        if child_epoch < parent_epoch {
+        if child_epoch < parent_epoch || *child_epoch > parent_epoch.saturating_add(1) {
             return Err(CertificateError::EpochMismatch {
                 declared: *child_epoch,
-                expected: *parent_epoch,
+                expected: parent_epoch.saturating_add(1),
             });
         }
         let Some(child_keys) = epoch_committees.get(child_epoch) else {
