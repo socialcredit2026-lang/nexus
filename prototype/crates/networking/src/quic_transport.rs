@@ -284,6 +284,8 @@ pub fn build_quic_server_config(
         .with_single_cert(vec![local_cert.cert_der.clone()], local_cert.key_der.clone_key())
         .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?;
     tls.alpn_protocols = vec![NEXUS_QUIC_ALPN.to_vec()];
+    // Disable TLS 1.3 session tickets/resumption so revoked certs can NEVER reconnect via cached tickets.
+    tls.send_tls13_tickets = 0;
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?;
     Ok(ServerConfig::with_crypto(Arc::new(quic_crypto)))
@@ -307,6 +309,7 @@ pub fn build_quic_client_config(
         .with_client_auth_cert(vec![local_cert.cert_der.clone()], local_cert.key_der.clone_key())
         .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?;
     tls.alpn_protocols = vec![NEXUS_QUIC_ALPN.to_vec()];
+    tls.resumption = rustls::client::Resumption::disabled();
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?;
     Ok(ClientConfig::new(Arc::new(quic_crypto)))
