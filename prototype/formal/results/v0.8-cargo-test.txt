@@ -1,0 +1,351 @@
+﻿cargo : warning: use of deprecated function `rustls::crypto::ring::default_provider`: no support for post-quantum 
+algorithms
+In riga:1 car:416
++ ... UTENTE\Documents\nexus\prototype; cargo test --workspace 2>&1 | Out-F ...
++                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (warning: use of...ntum algorithms:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  --> crates\networking\src\quic_transport.rs:42:35
+   |
+42 |     let _ = rustls::crypto::ring::default_provider().install_default();
+   |                                   ^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated function `rustls::crypto::ring::default_provider`: no support for post-quantum algorithms
+   --> crates\networking\src\quic_transport.rs:275:51
+    |
+275 |     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    |                                                   ^^^^^^^^^^^^^^^^
+
+warning: use of deprecated function `rustls::crypto::ring::default_provider`: no support for post-quantum algorithms
+   --> crates\networking\src\quic_transport.rs:299:51
+    |
+299 |     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    |                                                   ^^^^^^^^^^^^^^^^
+
+warning: `networking` (lib) generated 3 warnings
+warning: `networking` (lib test) generated 3 warnings (3 duplicates)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.43s
+     Running unittests src\lib.rs (target\debug\deps\admission-fc88325abaf43e03.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\adversarial.rs (target\debug\deps\adversarial-4312846f589a4ac6.exe)
+
+running 7 tests
+test tampered_reveals_trigger_deterministic_fallback_and_duplicate_commit_rejected ... ok
+test cross_epoch_seed_messages_and_order_independent_fallback ... ok
+test cutoff_immutability_and_duplicate_pubkey_rejected ... ok
+test unilateral_and_duplicate_governance_approvals_are_rejected ... ok
+test equivocation_evidence_disqualifies_offender_and_respects_churn_bound ... ok
+test admission_and_election_proof_roundtrip_is_deterministic ... ok
+test proof_completeness_and_verifier_order_independence ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running tests\transition.rs (target\debug\deps\transition-66d3190df6c6edae.exe)
+
+running 1 test
+test dual_proof_transition_accepts_valid_and_blocks_rogue_outgoing_substitution ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running unittests src\main.rs (target\debug\deps\agent_api-7ab582b6f459b9e4.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\canonical_encoding-0a490ab034f42bde.exe)
+
+running 2 tests
+test tests::rfc8949_shortest_integer_and_string_vectors ... ok
+test tests::roundtrip_is_deterministic ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\certificates-14e96cbad1dc79cd.exe)
+
+running 2 tests
+test tests::rejects_forged_low_quorum_threshold ... ok
+test tests::timeout_certificate_requires_valid_quorum ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\adversarial.rs (target\debug\deps\adversarial-2b68c661bc857c3b.exe)
+
+running 11 tests
+test parent_qc_commitment_binds_causal_ancestry ... ok
+test epoch_transition_certificate_enforces_consecutive_and_committee_hash ... ok
+test qc_rejects_object_scope_and_committee_replay ... ok
+test delayed_qc_tc_and_epoch_rollback_rules ... ok
+test qc_chain_verifies_recursively_and_enforces_epoch_committees ... ok
+test tc_rejects_embedded_qc_with_forged_threshold ... ok
+test tc_rejects_conflicting_locked_events_at_same_round ... ok
+test qc_tc_and_proposal_reject_cross_epoch_replay_even_with_same_keys ... ok
+test tc_detects_conflicting_qcs_at_same_round ... ok
+test tc_selects_highest_qc_out_of_order ... ok
+test qc_chain_rejects_invalid_parent_cases ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running unittests src\main.rs (target\debug\deps\cluster_demo-63531db5c528bde3.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\crypto-a060a10d9d49cbc9.exe)
+
+running 1 test
+test tests::domain_separation_prevents_cross_protocol_replay ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src\lib.rs (target\debug\deps\event_model-3b6fe3921a05b5c9.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\networking-420f5abc0bf633fa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\peer_node.rs (target\debug\deps\peer_node-e81f38b2a97bb354.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\envelope_adversarial.rs (target\debug\deps\envelope_adversarial-fee3eae7988ad1d5.exe)
+
+running 2 tests
+test dedup_cache_blocks_duplicate_digest_and_nonce_replay ... ok
+test signed_envelope_roundtrip_and_adversarial_rejections ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\framing.rs (target\debug\deps\framing-4a07fd39931db071.exe)
+
+running 1 test
+test canonical_frame_roundtrip_and_boundary_rejections ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\gossip.rs (target\debug\deps\gossip-4620ae3d66797625.exe)
+
+running 2 tests
+test bounded_queue_and_out_of_order_sync_buffer_enforce_caps ... ok
+test duplicate_forged_old_epoch_flood_and_lying_inventory_handled_safely ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\handshake_hardening.rs (target\debug\deps\handshake_hardening-57d7abd19fff76d7.exe)
+
+running 2 tests
+test csprng_nonces_transcript_tampering_role_swap_and_epoch_checks ... ok
+test peer_store_persists_revocation_rejects_concurrency_and_detects_corruption ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests\identity.rs (target\debug\deps\identity-9e77e513423097c4.exe)
+
+running 2 tests
+test peer_id_is_deterministic_and_distinct_per_key ... ok
+test validator_link_allows_transport_key_rotation_and_rejects_tampering ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests\multiprocess_quic.rs (target\debug\deps\multiprocess_quic-48e650f574f5f74c.exe)
+
+running 1 test
+test multiprocess_4_node_quic_gossip_partitions_sync_and_revocation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.97s
+
+     Running tests\partitions.rs (target\debug\deps\partitions-131c2b492f28a7f7.exe)
+
+running 3 tests
+test topology_2_partial_mesh_routes_around_offline_node ... ok
+test topology_3_isolated_peer_reconnect_syncs_missing_inventory ... ok
+test topology_1_ring_indirect_propagation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests\quic_transport.rs (target\debug\deps\quic_transport-7e54bf497f685f58.exe)
+
+running 2 tests
+test quic_mtls13_valid_handshake_and_encrypted_envelope_exchange ... ok
+test quic_rejects_unauthorized_and_revoked_certs_and_cross_epoch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.18s
+
+     Running tests\transport.rs (target\debug\deps\transport-a9634084ec96a7b3.exe)
+
+running 3 tests
+test handshake_rejects_unauthorized_peer_cross_epoch_and_oversized_frame ... ok
+test peer_registry_revocation_rate_limits_and_backoff ... ok
+test authenticated_handshake_envelope_exchange_and_4_peer_mesh ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+     Running unittests src\main.rs (target\debug\deps\nexus_core_demo-3dcf1a2679f4ce23.exe)
+
+running 7 tests
+test tests::double_spend_race_conflicts_second_event ... ok
+test tests::byzantine_split_brain_prevents_conflicting_commits ... ok
+test tests::policy_enforces_human_approval_threshold ... ok
+test tests::first_transaction_commits_and_verifies_independently ... ok
+test tests::conflicting_qc_attack_is_blocked_by_embedded_highest_qc_in_tc ... ok
+test tests::tampered_signature_and_replay_are_rejected ... ok
+test tests::rejects_invalid_payload_policy_and_causal_commitments ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src\lib.rs (target\debug\deps\object_state-2aa3368eaac8e726.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\policy_engine-11e9fb7090fa760b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\storage-f8d04d97558d4f42.exe)
+
+running 1 test
+test tests::atomic_multi_object_commit_persists_both_wallets_and_locks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\conformance.rs (target\debug\deps\conformance-e18a3dbd7146d3ef.exe)
+
+running 9 tests
+test scenario_2_timeout_before_qc_blocks_stale_round_vote ... ok
+test scenario_4_failed_atomic_vote_leaves_no_partial_state ... ok
+test scenario_1_vote_before_timeout_reports_lock ... ok
+test scenario_3_delayed_qc_after_timeout_preserves_monotonic_round ... ok
+test scenario_6_tc_with_conflicting_locks_is_rejected ... ok
+test scenario_7_child_qc_with_valid_parent_but_unauthorized_committee_is_rejected ... ok
+test scenario_5_disk_restart_recovers_all_durable_consensus_state ... ok
+test scenario_8_epoch_transition_persists_and_rejects_rollback_and_jump ... ok
+test scenario_9_atomic_epoch_activation_idempotent_and_rollback_safe ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests\durability.rs (target\debug\deps\durability-92c147f4eb799e0d.exe)
+
+running 6 tests
+test durability_pragmas_and_integrity_check ... ok
+test epoch_history_detects_gaps_and_discontinuities ... ok
+test wal_checkpoint_and_truncated_trailing_frame_recovery ... ok
+test fault_injection_mid_epoch_transition_rolls_back_all_keys ... ok
+test vote_locks_survive_repeated_reopen_cycles ... ok
+test historical_qc_and_etc_chain_verified_across_four_epochs ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+
+     Running unittests src\lib.rs (target\debug\deps\validator_node-8e0aff2183841ab5.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\deps\validator_node-549339fcfd5e7d17.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\epoch_rotation_live.rs (target\debug\deps\epoch_rotation_live-1450fc38e756bd17.exe)
+
+running 1 test
+test live_4_process_runtime_epoch_rotation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.44s
+
+     Running tests\p2p_consensus_live.rs (target\debug\deps\p2p_consensus_live-ff210da0f55995f0.exe)
+
+running 2 tests
+test quic_ingress_boundary_enforces_consensus_checks_and_revocation ... ok
+test p2p_only_mode_blocks_legacy_http_consensus_routes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+
+     Running tests\verified_transition_live.rs (target\debug\deps\verified_transition_live-918076471321d01b.exe)
+
+running 1 test
+test live_4_process_verified_epoch_transition ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.58s
+
+   Doc-tests admission
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests canonical_encoding
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests certificates
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests crypto
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests event_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests networking
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests object_state
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests policy_engine
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests validator_node
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
