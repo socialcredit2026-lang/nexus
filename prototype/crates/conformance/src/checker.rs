@@ -679,6 +679,78 @@ impl TlaEpochModel {
     }
 }
 
+/// Verify trace completeness: every state mutation visible in consecutive
+/// `post_snapshots` (epoch change, commit addition, committee_hash change) MUST
+/// be backed by an explicit causal action in the trace (prevents omitted-event
+/// false conformance).
+pub fn verify_trace_completeness(trace: &CanonicalTrace) -> Result<(), ConformanceError> {
+    let mut last_snap: BTreeMap<String, &NodeStateSnapshot> = BTreeMap::new();
+    let mut actions_since_snap: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+
+    for step in &trace.steps {
+        let (target_vid, kind): (Option<&str>, &'static str) = match &step.action {
+            CanonicalAction::HonestVote { validator, .. } => (Some(validator), "vote"),
+            CanonicalAction::ByzantineVote { validator, .. } => (Some(validator), "vote"),
+            CanonicalAction::FormQc { .. } => (None, "qc"),
+            CanonicalAction::Commit { validator, .. } => (Some(validator), "commit"),
+            CanonicalAction::SendEpochTransitionVote { validator, .. } => {
+                (Some(validator), "etc_vote")
+            }
+            CanonicalAction::ByzantineEpochTransitionVote { validator, .. } => {
+                (Some(validator), "etc_vote")
+            }
+            CanonicalAction::FormEtc { .. } => (None, "etc"),
+            CanonicalAction::AdvanceEpoch { validator, .. } => (Some(validator), "advance_epoch"),
+            CanonicalAction::CrashAndRestart { validator, .. } => (Some(validator), "restart"),
+        };
+        if let Some(vid) = target_vid {
+            actions_since_snap
+                .entry(vid.to_string())
+                .or_default()
+                .insert(kind);
+        }
+
+        for (vid, snap) in &step.post_snapshots {
+            if let Some(prev) = last_snap.get(vid) {
+                let seen = actions_since_snap.get(vid);
+                let has = |k: &str| seen.map(|s| s.contains(k)).unwrap_or(false);
+
+                if snap.epoch != prev.epoch && !has("advance_epoch") {
+                    return Err(ConformanceError::InvariantViolation {
+                        seq: step.seq,
+                        invariant: "TraceCompleteness",
+                        detail: format!(
+                            "{vid} epoch changed {} -> {} without explicit AdvanceEpoch action",
+                            prev.epoch, snap.epoch
+                        ),
+                    });
+                }
+                if snap.committee_hash != prev.committee_hash && !has("advance_epoch") {
+                    return Err(ConformanceError::InvariantViolation {
+                        seq: step.seq,
+                        invariant: "TraceCompleteness",
+                        detail: format!(
+                            "{vid} committee_hash changed without explicit AdvanceEpoch action"
+                        ),
+                    });
+                }
+                if snap.committed.len() > prev.committed.len() && !has("commit") {
+                    return Err(ConformanceError::InvariantViolation {
+                        seq: step.seq,
+                        invariant: "TraceCompleteness",
+                        detail: format!(
+                            "{vid} committed set grew without explicit Commit action"
+                        ),
+                    });
+                }
+            }
+            last_snap.insert(vid.clone(), snap);
+            actions_since_snap.remove(vid);
+        }
+    }
+    Ok(())
+}
+
 /// Replay a full `CanonicalTrace` step-by-step against `TlaEpochModel`.
 pub fn check_trace(trace: &CanonicalTrace) -> Result<CheckReport, ConformanceError> {
     let mut model = TlaEpochModel::init(trace.params.clone())?;
