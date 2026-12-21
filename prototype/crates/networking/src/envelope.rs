@@ -22,6 +22,11 @@ pub enum NetworkMessageKind {
     VerifiedEpochTransition,
     SeedCommit,
     SeedReveal,
+    EpochTransitionProposal,
+    EpochTransitionVote,
+    EpochTransitionCommit,
+    EpochSyncRequest,
+    EpochSyncResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

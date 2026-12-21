@@ -145,6 +145,15 @@ fn msg_kind(msg: &P2pConsensusMessage) -> NetworkMessageKind {
         P2pConsensusMessage::Commit { .. } => NetworkMessageKind::QuorumCertificate,
         P2pConsensusMessage::Timeout { .. } => NetworkMessageKind::Timeout,
         P2pConsensusMessage::ViewChange { .. } => NetworkMessageKind::TimeoutCertificate,
+        P2pConsensusMessage::EpochTransitionProposal { .. } => {
+            NetworkMessageKind::EpochTransitionProposal
+        }
+        P2pConsensusMessage::EpochTransitionVote { .. } => NetworkMessageKind::EpochTransitionVote,
+        P2pConsensusMessage::EpochTransitionCommit { .. } => {
+            NetworkMessageKind::EpochTransitionCommit
+        }
+        P2pConsensusMessage::EpochSyncRequest { .. } => NetworkMessageKind::EpochSyncRequest,
+        P2pConsensusMessage::EpochSyncResponse { .. } => NetworkMessageKind::EpochSyncResponse,
     }
 }
 
@@ -244,6 +253,11 @@ async fn run_quic_gossip_round(
                 }
                 P2pConsensusMessage::Timeout { timeout_vote } => engines[to_i].on_timeout(timeout_vote),
                 P2pConsensusMessage::ViewChange { tc } => engines[to_i].on_view_change(&tc).map(|_| vec![]),
+                P2pConsensusMessage::EpochTransitionProposal { .. }
+                | P2pConsensusMessage::EpochTransitionVote { .. }
+                | P2pConsensusMessage::EpochTransitionCommit { .. }
+                | P2pConsensusMessage::EpochSyncRequest { .. }
+                | P2pConsensusMessage::EpochSyncResponse { .. } => Ok(vec![]),
             };
             if let Ok(new_outbound) = res {
                 let mut q = queue.lock().unwrap();

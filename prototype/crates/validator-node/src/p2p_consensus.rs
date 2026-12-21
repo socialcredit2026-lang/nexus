@@ -12,11 +12,13 @@
 //!   - Every validator independently verifies the `QuorumCertificate`, re-executes
 //!     source & destination transitions, and commits atomically via SQLite.
 
+use admission::{ElectionProof, VerifiedEpochTransition};
 use canonical_encoding::encode_canonical;
 use certificates::{
     leader_for_round, trusted_quorum, verify_certificate_for_scope, verify_proposal,
-    verify_timeout_certificate_for_epoch, LockedVoteRef, QuorumCertificate, ReceiptStatus,
-    SignedProposal, TimeoutCertificate, TimeoutVote, ValidatorNode, Vote, VOTE_DOMAIN,
+    verify_timeout_certificate_for_epoch, EpochTransitionVote as EtVote, LockedVoteRef,
+    QuorumCertificate, ReceiptStatus, SignedProposal, TimeoutCertificate, TimeoutVote,
+    ValidatorNode, Vote, VOTE_DOMAIN,
 };
 use crypto::{verify_domain, Digest, PublicKeyBytes, SignatureBytes};
 use event_model::SignedEvent;
@@ -50,6 +52,28 @@ pub enum P2pConsensusMessage {
     },
     ViewChange {
         tc: TimeoutCertificate,
+    },
+    EpochTransitionProposal {
+        from_epoch: u64,
+        to_epoch: u64,
+        target_committee_hash: Digest,
+        election_proof: ElectionProof,
+    },
+    EpochTransitionVote {
+        from_epoch: u64,
+        vote: EtVote,
+    },
+    EpochTransitionCommit {
+        from_epoch: u64,
+        to_epoch: u64,
+        transition: VerifiedEpochTransition,
+    },
+    EpochSyncRequest {
+        from_epoch: u64,
+    },
+    EpochSyncResponse {
+        from_epoch: u64,
+        transitions: Vec<VerifiedEpochTransition>,
     },
 }
 
