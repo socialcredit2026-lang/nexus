@@ -10,6 +10,7 @@ members = [
     "crates/admission",
     "crates/networking",
     "crates/storage",
+    "crates/conformance",
     "crates/agent-api",
     "crates/validator-node",
     "crates/cluster-demo",
