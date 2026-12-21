@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NEXUS — Beyond Blockchain | Whitepaper v1.0</title>
+  <meta name="description" content="NEXUS è una proposta di architettura distribuita event-centric e object-centric per fiducia digitale verificabile, consenso BFT locale ed economie di agenti autonomi." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="skip_link">Vai al contenuto principale</a>
+
+  <!-- Research Status Banner -->
+  <div class="status-banner" role="note">
+    <div class="container status-banner__inner">
+      <span class="status-dot" aria-hidden="true"></span>
+      <p data-i18n="banner_text">
+        Documento di ricerca preliminare · Versione 1.0 · Dicembre 2026 — Proposta architetturale non auditata. Nessun token nativo o rete in produzione.
+      </p>
+      <a href="#whitepaper" class="status-banner__link" data-i18n="banner_cta">Scarica PDF</a>
+    </div>
+  </div>
+
+  <!-- Navigation -->
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a href="#top" class="brand" aria-label="NEXUS Home">
+        <svg class="brand-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="24" height="24" rx="5" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.3"/>
+          <circle cx="9" cy="9" r="2.2" fill="#38BDF8"/>
+          <circle cx="19" cy="9" r="2.2" fill="#2DD4BF"/>
+          <circle cx="14" cy="19" r="2.2" fill="#ECEFF4"/>
+          <path d="M9 9L19 9M9 9L14 19M19 9L14 19" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.3"/>
+        </svg>
+        <span class="brand-text">
+          <strong>NEXUS</strong>
+          <span class="brand-sub">v1.0</span>
+        </span>
+      </a>
+
+      <nav class="primary-nav" aria-label="Main navigation">
+        <a href="#thesis" data-i18n="nav_thesis">Tesi</a>
+        <a href="#architecture" data-i18n="nav_architecture">Architettura</a>
+        <a href="#consensus" data-i18n="nav_consensus">Consenso</a>
+        <a href="#agents" data-i18n="nav_agents">Agenti AI</a>
+        <a href="#security" data-i18n="nav_security">Sicurezza</a>
+        <a href="#roadmap" data-i18n="nav_roadmap">Roadmap</a>
+        <a href="#prototype" data-i18n="nav_prototype">Prototipo</a>
+        <a href="#whitepaper" data-i18n="nav_whitepaper">Whitepaper</a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language selector">
+          <button type="button" class="lang-btn is-active" data-lang="it" aria-pressed="true">IT</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+
+        <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_IT.pdf" download class="btn btn-sm btn-primary header-download" id="header-download-btn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span data-i18n="nav_download">PDF IT</span>
+        </a>
+
+        <button type="button" class="menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="mobile-nav" aria-label="Toggle menu">
+          <span></span>
+          <span></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobile-nav" hidden>
+      <nav class="container mobile-nav__links" aria-label="Mobile navigation">
+        <a href="#thesis" data-i18n="nav_thesis">Tesi</a>
+        <a href="#architecture" data-i18n="nav_architecture">Architettura</a>
+        <a href="#consensus" data-i18n="nav_consensus">Consenso</a>
+        <a href="#agents" data-i18n="nav_agents">Agenti AI</a>
+        <a href="#security" data-i18n="nav_security">Sicurezza</a>
+        <a href="#roadmap" data-i18n="nav_roadmap">Roadmap</a>
+        <a href="#prototype" data-i18n="nav_prototype">Prototipo</a>
+        <a href="#whitepaper" data-i18n="nav_whitepaper">Whitepaper</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">
+            <span class="eyebrow-tag">RESEARCH SPEC</span>
+            <span data-i18n="hero_eyebrow">Protocollo decentralizzato · Dicembre 2026</span>
+          </p>
+          <h1 data-i18n="hero_title">
+            Oltre la blockchain.<br />
+            <span class="accent-text">Eventi verificabili,</span><br />
+            consenso locale.
+          </h1>
+          <p class="hero-lead" data-i18n="hero_lead">
+            NEXUS propone un'infrastruttura distribuita event-centric e object-centric: le operazioni indipendenti procedono in parallelo, mentre il consenso BFT interviene solo dove esistono conflitti reali sullo stesso stato.
+          </p>
+
+          <blockquote class="hero-principle">
+            <p data-i18n="hero_principle">
+              “Verificare localmente ciò che è locale; coordinare in modo forte ciò che è conteso; non confondere la validità crittografica di un messaggio con la verità del suo contenuto.”
+            </p>
+          </blockquote>
+
+          <div class="hero-cta-group">
+            <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_IT.pdf" download class="btn btn-primary" id="hero-download-primary">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+              <span data-i18n="hero_cta_primary">Scarica Whitepaper (IT · 15 pag.)</span>
+            </a>
+            <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_EN.pdf" download class="btn btn-secondary" id="hero-download-secondary">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+              </svg>
+              <span data-i18n="hero_cta_secondary">English Edition (EN · 9 pag.)</span>
+            </a>
+          </div>
+
+          <dl class="hero-meta">
+            <div>
+              <dt data-i18n="meta_version_label">Versione</dt>
+              <dd class="mono">v1.0</dd>
+            </div>
+            <div>
+              <dt data-i18n="meta_model_label">Paradigma</dt>
+              <dd data-i18n="meta_model_value">Event &amp; Object-Centric</dd>
+            </div>
+            <div>
+              <dt data-i18n="meta_consensus_label">Consenso</dt>
+              <dd class="mono">BFT n = 3f + 1</dd>
+            </div>
+            <div>
+              <dt data-i18n="meta_status_label">Stato</dt>
+              <dd class="status-warn" data-i18n="meta_status_value">Proposta non auditata</dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- Interactive Architecture Visualizer -->
+        <div class="hero-visual" aria-label="Interactive NEXUS execution model diagram">
+          <div class="panel visual-panel">
+            <div class="visual-panel__header">
+              <span class="mono visual-title" data-i18n="viz_title">Modello di esecuzione</span>
+              <div class="viz-toggle" role="group" aria-label="Execution mode">
+                <button type="button" class="viz-btn is-active" data-mode="parallel" data-i18n="viz_mode_parallel">Oggetti indipendenti</button>
+                <button type="button" class="viz-btn" data-mode="conflict" data-i18n="viz_mode_conflict">Conflitto conteso</button>
+              </div>
+            </div>
+
+            <div class="viz-canvas-wrap">
+              <svg id="dag-svg" viewBox="0 0 460 300" class="dag-svg" role="img" aria-label="Causal event graph diagram">
+                <defs>
+                  <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+                    <path d="M 24 0 L 0 0 0 24" fill="none" stroke="rgba(255,255,255,0.035)" stroke-width="1"/>
+                  </pattern>
+                </defs>
+                <rect width="460" height="300" fill="url(#grid)" />
+
+                <!-- Parallel Mode Group -->
+                <g id="viz-parallel">
+                  <!-- Lane Labels -->
+                  <text x="20" y="64" class="svg-lane">obj:wallet-A</text>
+                  <text x="20" y="154" class="svg-lane">obj:cred-09</text>
+                  <text x="20" y="244" class="svg-lane">obj:iot-42</text>
+
+                  <!-- Lane baselines -->
+                  <line x1="120" y1="60" x2="430" y2="60" class="svg-track" />
+                  <line x1="120" y1="150" x2="430" y2="150" class="svg-track" />
+                  <line x1="120" y1="240" x2="430" y2="240" class="svg-track" />
+
+                  <!-- Causal edges -->
+                  <path d="M148 60 L238 60" class="svg-edge-teal" />
+                  <path d="M262 60 L358 60" class="svg-edge-teal" />
+
+                  <path d="M148 150 L278 150" class="svg-edge-cyan" />
+                  <path d="M302 150 L388 150" class="svg-edge-cyan" />
+
+                  <path d="M148 240 L218 240" class="svg-edge-light" />
+                  <path d="M242 240 L328 240" class="svg-edge-light" />
+
+                  <!-- Cross causal reference (non-blocking) -->
+                  <path d="M250 72 C250 112, 290 110, 290 138" class="svg-edge-dashed" />
+
+                  <!-- Nodes -->
+                  <circle cx="136" cy="60" r="11" class="svg-node-base" />
+                  <text x="136" y="64" class="svg-node-txt">S₀</text>
+                  <circle cx="250" cy="60" r="12" class="svg-node-teal anim-pulse" />
+                  <text x="250" y="64" class="svg-node-txt-dark">e₁</text>
+                  <circle cx="370" cy="60" r="12" class="svg-node-teal" />
+                  <text x="370" y="64" class="svg-node-txt-dark">S₂</text>
+
+                  <circle cx="136" cy="150" r="11" class="svg-node-base" />
+                  <text x="136" y="154" class="svg-node-txt">S₀</text>
+                  <circle cx="290" cy="150" r="12" class="svg-node-cyan anim-pulse-delay" />
+                  <text x="290" y="154" class="svg-node-txt-dark">e₂</text>
+                  <circle cx="400" cy="150" r="12" class="svg-node-cyan" />
+                  <text x="400" y="154" class="svg-node-txt-dark">S₂</text>
+
+                  <circle cx="136" cy="240" r="11" class="svg-node-base" />
+                  <text x="136" y="244" class="svg-node-txt">S₀</text>
+                  <circle cx="230" cy="240" r="12" class="svg-node-light" />
+                  <text x="230" y="244" class="svg-node-txt-dark">e₃</text>
+                  <circle cx="340" cy="240" r="12" class="svg-node-light" />
+                  <text x="340" y="244" class="svg-node-txt-dark">S₂</text>
+
+                  <!-- Badge -->
+                  <rect x="275" y="14" width="165" height="22" rx="4" fill="rgba(45,212,191,0.12)" stroke="rgba(45,212,191,0.35)" />
+                  <text x="357" y="29" class="svg-badge-teal" id="svg-badge-parallel">NO GLOBAL LOCK · PARALLEL</text>
+                </g>
+
+                <!-- Conflict Mode Group -->
+                <g id="viz-conflict" style="display:none;">
+                  <text x="20" y="154" class="svg-lane">obj:wallet-A</text>
+                  <line x1="120" y1="150" x2="430" y2="150" class="svg-track" />
+
+                  <!-- Forking conflicting events -->
+                  <path d="M148 150 C175 150, 180 90, 212 90" class="svg-edge-amber" />
+                  <path d="M148 150 C175 150, 180 210, 212 210" class="svg-edge-red" />
+
+                  <!-- To BFT Committee -->
+                  <path d="M236 90 C268 90, 272 136, 296 144" class="svg-edge-amber" />
+                  <path d="M236 210 C268 210, 272 164, 296 156" class="svg-edge-red-dashed" />
+
+                  <!-- To Finalized State -->
+                  <path d="M366 150 L402 150" class="svg-edge-teal" />
+
+                  <!-- State S_v -->
+                  <circle cx="136" cy="150" r="13" class="svg-node-base" />
+                  <text x="136" y="154" class="svg-node-txt">Sᵥ</text>
+
+                  <!-- Competing Event A -->
+                  <circle cx="224" cy="90" r="13" class="svg-node-teal" />
+                  <text x="224" y="94" class="svg-node-txt-dark">tx₁</text>
+                  <text x="224" y="66" class="svg-small-lbl" text-anchor="middle" fill="#2DD4BF">COMMITTED</text>
+
+                  <!-- Competing Event B -->
+                  <circle cx="224" cy="210" r="13" class="svg-node-red" />
+                  <text x="224" y="214" class="svg-node-txt-light">tx₂</text>
+                  <text x="224" y="238" class="svg-small-lbl" text-anchor="middle" fill="#F87171">REJECTED</text>
+
+                  <!-- BFT Committee Box -->
+                  <rect x="296" y="114" width="70" height="72" rx="6" fill="rgba(56,189,248,0.1)" stroke="rgba(56,189,248,0.5)" stroke-width="1.3" />
+                  <text x="331" y="142" class="svg-bft-title" text-anchor="middle">BFT</text>
+                  <text x="331" y="158" class="svg-bft-sub" text-anchor="middle">QC 2f+1</text>
+                  <text x="331" y="173" class="svg-bft-sub" text-anchor="middle">7 / 10</text>
+
+                  <!-- Final State -->
+                  <circle cx="416" cy="150" r="14" class="svg-node-teal" />
+                  <text x="416" y="154" class="svg-node-txt-dark">Sᵥ₊₁</text>
+
+                  <rect x="242" y="14" width="198" height="22" rx="4" fill="rgba(245,158,11,0.12)" stroke="rgba(245,158,11,0.4)" />
+                  <text x="341" y="29" class="svg-badge-amber" id="svg-badge-conflict">SAFETY FIRST · QUORUM CERT</text>
+                </g>
+              </svg>
+            </div>
+
+            <div class="visual-panel__footer">
+              <p id="viz-caption" data-i18n="viz_caption_parallel">
+                Oggetti indipendenti (`wallet-A`, `cred-09`, `iot-42`) evolvono in parallelo senza attendere un ordinamento globale unico.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Thesis & Separation of Concerns -->
+    <section class="section" id="thesis">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">01 · <span data-i18n="thesis_kicker">TESI CENTRALE</span></p>
+          <h2 data-i18n="thesis_title">Separare ciò che le blockchain tradizionali fondono insieme</h2>
+          <p class="section-desc" data-i18n="thesis_desc">
+            Un registro globale ordina anche operazioni che non condividono alcuno stato. NEXUS riduce il coordinamento globale separando esplicitamente tre proprietà fondamentali.
+          </p>
+        </div>
+
+        <div class="triad-grid">
+          <article class="card">
+            <div class="card-index mono">01</div>
+            <h3 data-i18n="triad_1_title">Validità</h3>
+            <p data-i18n="triad_1_body">
+              L'evento rispetta serializzazione canonica, firme crittografiche, policy autorizzative e precondizioni della macchina a stati deterministica?
+            </p>
+            <span class="card-tag mono" data-i18n="triad_1_tag">Verifica locale</span>
+          </article>
+
+          <article class="card">
+            <div class="card-index mono">02</div>
+            <h3 data-i18n="triad_2_title">Consenso</h3>
+            <p data-i18n="triad_2_body">
+              Quale transizione prevale quando due o più eventi competono sullo stesso oggetto o risorsa condivisa? Risolto tramite comitato BFT locale.
+            </p>
+            <span class="card-tag mono card-tag--cyan" data-i18n="triad_2_tag">Solo sui conflitti</span>
+          </article>
+
+          <article class="card">
+            <div class="card-index mono">03</div>
+            <h3 data-i18n="triad_3_title">Disponibilità</h3>
+            <p data-i18n="triad_3_body">
+              I payload e le prove necessarie alla verifica restano effettivamente recuperabili? Un hash o un certificato non garantiscono da soli che il dato esista.
+            </p>
+            <span class="card-tag mono card-tag--amber" data-i18n="triad_3_tag">Replica esplicita</span>
+          </article>
+        </div>
+
+        <!-- Comparison: Goals vs Non-Goals -->
+        <div class="split-panel mt-lg">
+          <div class="split-col">
+            <h3 class="split-heading">
+              <span class="indicator indicator--ok" aria-hidden="true"></span>
+              <span data-i18n="goals_title">Obiettivi di progetto</span>
+            </h3>
+            <ul class="clean-list" id="goals-list"></ul>
+          </div>
+          <div class="split-col split-col--border">
+            <h3 class="split-heading">
+              <span class="indicator indicator--no" aria-hidden="true"></span>
+              <span data-i18n="nongoals_title">Non-obiettivi espliciti</span>
+            </h3>
+            <ul class="clean-list clean-list--muted" id="nongoals-list"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture Layers & Code Inspector -->
+    <section class="section section--alt" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">02 · <span data-i18n="arch_kicker">ARCHITETTURA A LIVELLI</span></p>
+          <h2 data-i18n="arch_title">Otto livelli modulari e un modello dati deterministico</h2>
+          <p class="section-desc" data-i18n="arch_desc">
+            Ogni livello espone responsabilità e artefatti chiari, permettendo implementazioni interoperabili e una migrazione sicura delle primitive crittografiche.
+          </p>
+        </div>
+
+        <div class="arch-layout">
+          <div class="layer-stack" id="layer-stack" role="tablist" aria-label="Architecture layers"></div>
+          <div class="layer-detail panel" id="layer-detail" role="tabpanel" aria-live="polite"></div>
+        </div>
+
+        <!-- Code & Specification Tabs -->
+        <div class="code-workbench panel mt-lg">
+          <div class="code-workbench__header">
+            <div class="code-tabs" role="tablist" aria-label="Protocol specifications">
+              <button type="button" class="code-tab is-active" data-tab="event" role="tab" aria-selected="true" data-i18n="tab_event">Event Envelope</button>
+              <button type="button" class="code-tab" data-tab="transition" role="tab" aria-selected="false" data-i18n="tab_transition">Transizione (Rust)</button>
+              <button type="button" class="code-tab" data-tab="sdk" role="tab" aria-selected="false" data-i18n="tab_sdk">Agent API (TS)</button>
+              <button type="button" class="code-tab" data-tab="policy" role="tab" aria-selected="false" data-i18n="tab_policy">AgentPolicy</button>
+            </div>
+            <button type="button" class="btn-copy mono" id="copy-code-btn" data-i18n="copy_btn">Copia</button>
+          </div>
+          <pre class="code-block"><code id="code-display"></code></pre>
+          <div class="code-workbench__footer mono" id="code-caption"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Local Consensus & BFT Quorum Explorer -->
+    <section class="section" id="consensus">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">03 · <span data-i18n="cons_kicker">CONSENSO BFT LOCALE</span></p>
+          <h2 data-i18n="cons_title">Safety prioritaria durante conflitti e partizioni</h2>
+          <p class="section-desc" data-i18n="cons_desc">
+            Ogni comitato locale segue il modello classico Byzantine Fault Tolerant (n = 3f + 1, quorum 2f + 1). Se una partizione impedisce il quorum, la progressione si ferma invece di finalizzare storie incompatibili.
+          </p>
+        </div>
+
+        <div class="consensus-grid">
+          <div class="panel bft-interactive">
+            <div class="bft-header">
+              <h3 data-i18n="bft_calc_title">Calcolatore Comitato BFT</h3>
+              <span class="mono badge-cyan">n = 3f + 1</span>
+            </div>
+
+            <div class="bft-slider-group">
+              <label for="f-slider" class="bft-label">
+                <span data-i18n="bft_faults_label">Validatori bizantini tollerati (f)</span>
+                <strong class="mono" id="f-value">3</strong>
+              </label>
+              <input type="range" id="f-slider" min="1" max="10" value="3" step="1" />
+              <div class="bft-presets">
+                <button type="button" class="preset-btn" data-f="1">n=4</button>
+                <button type="button" class="preset-btn" data-f="2">n=7</button>
+                <button type="button" class="preset-btn is-active" data-f="3">n=10</button>
+                <button type="button" class="preset-btn" data-f="4">n=13</button>
+              </div>
+            </div>
+
+            <div class="bft-metrics">
+              <div class="bft-metric">
+                <span class="mono" data-i18n="bft_n">Totale nodi (n)</span>
+                <strong class="mono" id="n-value">10</strong>
+              </div>
+              <div class="bft-metric">
+                <span class="mono" data-i18n="bft_q">Quorum (2f + 1)</span>
+                <strong class="mono accent-teal" id="q-value">7</strong>
+              </div>
+              <div class="bft-metric">
+                <span class="mono" data-i18n="bft_f">Tolleranza (f)</span>
+                <strong class="mono accent-amber" id="f-metric">3</strong>
+              </div>
+            </div>
+
+            <div class="node-grid" id="node-grid" aria-label="Validator quorum visualization"></div>
+            <p class="bft-note" data-i18n="bft_note">
+              Nota dal whitepaper: il numero di validatori non basta da solo; la sicurezza richiede chiavi indipendenti, rotazione non manipolabile e resistenza Sybil.
+            </p>
+          </div>
+
+          <div class="flow-panel">
+            <h3 data-i18n="flow_title">Fasi del protocollo di commit</h3>
+            <ol class="phase-steps" id="consensus-steps"></ol>
+
+            <div class="formula-box mono">
+              <span class="formula-label" data-i18n="formula_label">Equazione di transizione deterministica</span>
+              <code>S_(v+1) = Transition(S_v, event, policy)</code>
+              <code>d = H(domain_separator || CanonicalEncode(event))</code>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AI Agents & Candidate Stack -->
+    <section class="section section--alt" id="agents">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">04 · <span data-i18n="agents_kicker">AGENTI AUTONOMI &amp; STACK</span></p>
+          <h2 data-i18n="agents_title">Progettato per l'interazione sicura machine-to-machine</h2>
+          <p class="section-desc" data-i18n="agents_desc">
+            NEXUS separa la capacità di un modello AI di proporre un'azione dall'autorità crittografica di eseguirla. Il policy engine è deterministico ed esterno al modello.
+          </p>
+        </div>
+
+        <div class="agents-grid">
+          <div class="panel">
+            <h3 data-i18n="agents_rules_title">Principi di sicurezza per agenti AI</h3>
+            <ul class="clean-list" id="agent-rules-list"></ul>
+          </div>
+
+          <div class="panel">
+            <h3 data-i18n="stack_title">Stack candidato — NEXUS Core v0.1</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="th_component">Componente</th>
+                    <th data-i18n="th_choice">Scelta iniziale</th>
+                    <th data-i18n="th_note">Nota</th>
+                  </tr>
+                </thead>
+                <tbody id="stack-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Threat Model & Falsification -->
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">05 · <span data-i18n="sec_kicker">MODELLO DI MINACCIA</span></p>
+          <h2 data-i18n="sec_title">Limiti reali, rischi aperti e criteri di falsificazione</h2>
+          <p class="section-desc" data-i18n="sec_desc">
+            Nessuna singola primitiva — firma, hash, VRF, BFT o ZK proof — risolve l'intero modello di minaccia. Ecco le superfici d'attacco riconosciute nel whitepaper.
+          </p>
+        </div>
+
+        <div class="table-wrap panel">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th data-i18n="th_threat">Minaccia</th>
+                <th data-i18n="th_goal">Obiettivo dell'attaccante</th>
+                <th data-i18n="th_mitigation">Mitigazioni e limiti</th>
+              </tr>
+            </thead>
+            <tbody id="threat-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="falsification-box mt-lg">
+          <div class="falsification-header">
+            <span class="mono badge-amber" data-i18n="fals_badge">RIGORE SCIENTIFICO</span>
+            <h3 data-i18n="fals_title">Quando la tesi di NEXUS va considerata falsificata</h3>
+          </div>
+          <div class="falsification-grid" id="falsification-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Roadmap -->
+    <section class="section section--alt" id="roadmap">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">06 · <span data-i18n="road_kicker">ROADMAP DI RICERCA</span></p>
+          <h2 data-i18n="road_title">Avanzamento guidato da prove, non da date di calendario</h2>
+          <p class="section-desc" data-i18n="road_desc">
+            L'orizzonte di 12 mesi è un'ipotesi organizzativa: ogni fase richiede un gate tecnico verificabile prima di procedere.
+          </p>
+        </div>
+
+        <div class="roadmap-grid" id="roadmap-grid"></div>
+      </div>
+    </section>
+
+    <!-- Live Prototype Core v0.1 -->
+    <section class="section" id="prototype">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">07 · <span data-i18n="proto_kicker">PROTOTIPO CORE v0.1</span></p>
+          <h2 data-i18n="proto_title">Dalla teoria al codice: Rust, SQLite e cluster BFT a 4 processi</h2>
+          <p class="section-desc" data-i18n="proto_desc">
+            Insieme al whitepaper abbiamo realizzato uno scaffold locale pure-Rust (zero token reale, chiavi di test) per verificare firme Ed25519, policy esterne, commit atomico multi-oggetto e regola Safety First su 4 processi OS distinti.
+          </p>
+        </div>
+
+        <div class="triad-grid">
+          <article class="card">
+            <div class="card-index mono">CRATE · HTTP/JSON</div>
+            <h3 data-i18n="proto_c1_title">Agent API &amp; Console</h3>
+            <p data-i18n="proto_c1_body">
+              Server locale Axum su 127.0.0.1:8080 con dashboard interattiva su / e rotte tipizzate (/health, /state, /events, /transfer, /verify, /reset).
+            </p>
+            <span class="card-tag mono" data-i18n="proto_c1_tag">agent-api · verificato</span>
+          </article>
+
+          <article class="card">
+            <div class="card-index mono">CRATE · SQLITE WAL</div>
+            <h3 data-i18n="proto_c2_title">Persistenza &amp; Atomicity</h3>
+            <p data-i18n="proto_c2_body">
+              Database SQLite bundled (nexus_core.db) con commit atomico BEGIN IMMEDIATE: addebito su wallet:agent-A, accredito su B/C, QC e lock persistenti in un'unica transazione.
+            </p>
+            <span class="card-tag mono card-tag--cyan" data-i18n="proto_c2_tag">storage · 7/7 test OK</span>
+          </article>
+
+          <article class="card">
+            <div class="card-index mono">CRATE · MULTI-PROCESS</div>
+            <h3 data-i18n="proto_c3_title">Validatori V1..V4</h3>
+            <p data-i18n="proto_c3_body">
+              Quattro processi OS indipendenti (porte 9001–9004) con chiavi Ed25519 e lock DB separati, più test automatico di crash, partizione e ripresa.
+            </p>
+            <span class="card-tag mono card-tag--amber" data-i18n="proto_c3_tag">cluster-demo · Safety First</span>
+          </article>
+        </div>
+
+        <div class="proto-workbench mt-lg">
+          <!-- Interactive 4-Node Fault Simulator -->
+          <div class="panel proto-sim">
+            <div class="bft-header">
+              <h3 data-i18n="proto_sim_title">Simulatore Fault &amp; Safety First</h3>
+              <span class="mono badge-cyan" id="proto-sim-badge">4 / 4 ONLINE</span>
+            </div>
+            <p class="proto-sim__hint" data-i18n="proto_sim_hint">
+              Clicca sui validatori per spegnerli o riaccenderli e osservare il comportamento del quorum BFT (n = 4, f = 1, quorum = 3).
+            </p>
+            <div class="sim-nodes" id="sim-nodes">
+              <button type="button" class="sim-node is-online" data-node="V1" aria-pressed="true">
+                <span class="sim-node__dot"></span>
+                <strong class="mono">V1</strong>
+                <span class="mono sim-node__port">:9001</span>
+              </button>
+              <button type="button" class="sim-node is-online" data-node="V2" aria-pressed="true">
+                <span class="sim-node__dot"></span>
+                <strong class="mono">V2</strong>
+                <span class="mono sim-node__port">:9002</span>
+              </button>
+              <button type="button" class="sim-node is-online" data-node="V3" aria-pressed="true">
+                <span class="sim-node__dot"></span>
+                <strong class="mono">V3</strong>
+                <span class="mono sim-node__port">:9003</span>
+              </button>
+              <button type="button" class="sim-node is-online" data-node="V4" aria-pressed="true">
+                <span class="sim-node__dot"></span>
+                <strong class="mono">V4</strong>
+                <span class="mono sim-node__port">:9004</span>
+              </button>
+            </div>
+            <div class="sim-outcome is-ok" id="sim-outcome" role="status" aria-live="polite">
+              <strong class="mono" id="sim-outcome-title">COMMITTED · QC 4/4</strong>
+              <p id="sim-outcome-desc"></p>
+            </div>
+          </div>
+
+          <!-- Verified Results & Quickstart -->
+          <div class="panel proto-results">
+            <h3 data-i18n="proto_res_title">Risultati reali verificati (cluster-demo)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="proto_th_scenario">Scenario</th>
+                    <th data-i18n="proto_th_votes">Voti</th>
+                    <th data-i18n="proto_th_result">Esito</th>
+                  </tr>
+                </thead>
+                <tbody id="proto-results-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="proto-cli mt-sm">
+              <div class="proto-cli__head">
+                <span class="mono" data-i18n="proto_cli_label">Esegui in locale (PowerShell)</span>
+                <button type="button" class="btn-copy mono" id="copy-cli-btn" data-i18n="copy_btn">Copia</button>
+              </div>
+              <pre class="code-block"><code id="proto-cli-code">cd prototype
+cargo test --workspace
+cargo run -p agent-api
+# oppure test cluster 4 processi:
+cargo build -p validator-node -p cluster-demo
+cargo run -p cluster-demo</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Whitepaper Download Center -->
+    <section class="section section--alt" id="whitepaper">
+      <div class="container">
+        <div class="download-center panel">
+          <div class="download-intro">
+            <p class="section-kicker mono">08 · <span data-i18n="dl_kicker">DOCUMENTAZIONE UFFICIALE</span></p>
+            <h2 data-i18n="dl_title">Scarica il Whitepaper NEXUS v1.0</h2>
+            <p class="section-desc" data-i18n="dl_desc">
+              Entrambe le edizioni sono disponibili per il download diretto in PDF. L'edizione italiana include la specifica estesa con repository layout, pseudocodice, API TypeScript e glossario completo; l'edizione inglese offre la sintesi tecnica preliminare.
+            </p>
+          </div>
+
+          <div class="download-cards">
+            <article class="dl-card dl-card--featured">
+              <div class="dl-card__top">
+                <span class="mono dl-lang-tag">PDF · IT</span>
+                <span class="mono dl-meta">15 pag. · 68 KB</span>
+              </div>
+              <h3>NEXUS: Beyond Blockchain</h3>
+              <p data-i18n="dl_it_desc">
+                Edizione italiana completa: visione, modello concettuale, architettura 8 livelli, fondamenti crittografici, BFT, agenti AI, threat model e prototipo Core v0.1.
+              </p>
+              <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_IT.pdf" download="NEXUS_Beyond_Blockchain_Whitepaper_v1.0_IT.pdf" class="btn btn-primary btn-block">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                <span data-i18n="dl_it_btn">Scarica PDF Italiano</span>
+              </a>
+              <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_IT.pdf" target="_blank" rel="noopener" class="dl-preview-link" data-i18n="dl_preview">Apri nel browser →</a>
+            </article>
+
+            <article class="dl-card">
+              <div class="dl-card__top">
+                <span class="mono dl-lang-tag">PDF · EN</span>
+                <span class="mono dl-meta">9 pages · 48 KB</span>
+              </div>
+              <h3>NEXUS: Beyond Blockchain</h3>
+              <p data-i18n="dl_en_desc">
+                English Edition: streamlined preliminary technical whitepaper covering event-centric proof networks, localized consensus, Sybil resistance, AI-agent safety, and open research questions.
+              </p>
+              <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_EN.pdf" download="NEXUS_Beyond_Blockchain_Whitepaper_v1.0_EN.pdf" class="btn btn-secondary btn-block">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                <span data-i18n="dl_en_btn">Download English PDF</span>
+              </a>
+              <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_EN.pdf" target="_blank" rel="noopener" class="dl-preview-link" data-i18n="dl_preview_en">Open in browser →</a>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <strong>NEXUS — Beyond Blockchain</strong>
+        <p data-i18n="footer_disclaimer">
+          Proposta concettuale e specifica preliminare v1.0 (Dicembre 2026). Non costituisce consulenza finanziaria, legale o di sicurezza, né una rete in produzione.
+        </p>
+      </div>
+      <div class="footer-links">
+        <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_IT.pdf" download class="mono">Whitepaper_IT.pdf</a>
+        <a href="./NEXUS_Beyond_Blockchain_Whitepaper_v1.0_EN.pdf" download class="mono">Whitepaper_EN.pdf</a>
+        <a href="#top" data-i18n="footer_top">Torna su ↑</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

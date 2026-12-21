@@ -1,0 +1,13 @@
+[package]
+name = "object-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+canonical-encoding.workspace = true
+crypto.workspace = true
+event-model.workspace = true
+policy-engine.workspace = true
+serde.workspace = true
+thiserror.workspace = true

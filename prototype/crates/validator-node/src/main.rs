@@ -1,0 +1,1016 @@
+//! Standalone NEXUS BFT Validator Node process (`validator-node`) — Polished Phase 2–4.
+//!
+//! Each validator independently owns:
+//! - Its own Ed25519 signing key & trusted committee public keys (`V1..V4`)
+//! - Its own authoritative `AgentPolicy` & local system clock
+//! - Replicated SQLite state for ALL wallets (`wallet:agent-A`, `B`, `C`)
+//! - Persisted `current_round` and `highest_qc` across restarts
+//! - Atomic multi-object `VotePayload` certifying BOTH debit AND credit commitments
+//! - Durable equivocation locks (`try_lock_vote` before returning any vote)
+//! - Header-authenticated `/admin/*` routes (`x-nexus-admin-token`)
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use certificates::{
+    highest_qc_from_tc, leader_for_round, verify_certificate_for_object, verify_proposal,
+    verify_timeout_certificate, LockedVoteRef, QuorumCertificate, ReceiptStatus, SignedProposal,
+    TimeoutCertificate, ValidatorNode, Vote,
+};
+use crypto::{keypair_from_seed, verify_domain, PublicKeyBytes, SignatureBytes};
+use event_model::SignedEvent;
+use object_state::{validate_transition, ObjectState};
+use policy_engine::AgentPolicy;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use storage::{SqliteStore, StorageError};
+
+pub const APPROVAL_DOMAIN: &str = "NEXUS:APPROVAL:v1";
+
+struct ValidatorRuntime {
+    node: ValidatorNode,
+    store: SqliteStore,
+    wallets: BTreeMap<String, ObjectState>,
+    policy: AgentPolicy,
+    committee_keys: BTreeMap<String, PublicKeyBytes>,
+    committee_ids: Vec<String>,
+    approver_public_key: PublicKeyBytes,
+    admin_token: String,
+    current_round: u64,
+    highest_qc: Option<QuorumCertificate>,
+    last_lock: Option<LockedVoteRef>,
+    offline: bool,
+}
+
+type SharedValidator = Arc<Mutex<ValidatorRuntime>>;
+
+#[derive(Deserialize)]
+struct VoteRequest {
+    event: SignedEvent,
+    round: u64,
+    /// Mandatory cryptographically signed leader proposal envelope.
+    signed_proposal: SignedProposal,
+    prev_qc: Option<QuorumCertificate>,
+    /// Required when advancing `round > current_round` without a matching `prev_qc`.
+    timeout_cert: Option<TimeoutCertificate>,
+    human_approval_sig: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct VoteResponse {
+    validator_id: String,
+    vote: Option<Vote>,
+    round: u64,
+    status: &'static str,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommitRequest {
+    event: SignedEvent,
+    qc: QuorumCertificate,
+    human_approval_sig: Option<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct CommitResponse {
+    validator_id: String,
+    status: &'static str,
+    version: u64,
+    balance_minor: u64,
+    dest_object_id: String,
+    dest_version: u64,
+    dest_balance_minor: u64,
+    state_commitment: String,
+    current_round: u64,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FaultRequest {
+    offline: bool,
+}
+
+#[derive(Deserialize)]
+struct ViewChangeRequest {
+    tc: TimeoutCertificate,
+}
+
+fn authoritative_policy() -> AgentPolicy {
+    AgentPolicy {
+        policy_id: "policy:v1".into(),
+        asset: "TEST-USD".into(),
+        daily_limit_minor: 10_000,
+        per_transaction_limit_minor: 2_000,
+        allowed_categories: ["data", "compute", "api"].into_iter().map(String::from).collect(),
+        allow_unknown_recipients: false,
+        allowed_recipients: BTreeSet::from(["agent-B".to_string(), "agent-C".to_string()]),
+        human_approval_above_minor: 1_000,
+        expires_at_unix: 1_893_455_999,
+    }
+}
+
+fn trusted_committee() -> (BTreeMap<String, PublicKeyBytes>, Vec<String>) {
+    let specs = [("V1", 11u8), ("V2", 12u8), ("V3", 13u8), ("V4", 14u8)];
+    let mut keys = BTreeMap::new();
+    let mut ids = Vec::new();
+    for (id, seed) in specs {
+        let (_, pk) = keypair_from_seed([seed; 32]);
+        keys.insert(id.to_string(), pk);
+        ids.push(id.to_string());
+    }
+    (keys, ids)
+}
+
+fn genesis_wallets() -> BTreeMap<String, ObjectState> {
+    let (_, pk_a) = keypair_from_seed([1u8; 32]);
+    let (_, pk_b) = keypair_from_seed([2u8; 32]);
+    let (_, pk_c) = keypair_from_seed([3u8; 32]);
+    let mut map = BTreeMap::new();
+    map.insert(
+        "wallet:agent-A".into(),
+        ObjectState::new("wallet:agent-A", pk_a, "TEST-USD", 10_000),
+    );
+    map.insert(
+        "wallet:agent-B".into(),
+        ObjectState::new("wallet:agent-B", pk_b, "TEST-USD", 0),
+    );
+    map.insert(
+        "wallet:agent-C".into(),
+        ObjectState::new("wallet:agent-C", pk_c, "TEST-USD", 0),
+    );
+    map
+}
+
+fn local_now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX_EPOCH")
+        .as_secs()
+}
+
+fn verify_human_approval(
+    approver_pk: &PublicKeyBytes,
+    event_id: &[u8; 32],
+    sig_opt: Option<&[u8]>,
+) -> bool {
+    let Some(sig_slice) = sig_opt else {
+        return false;
+    };
+    let Ok(sig_bytes) = SignatureBytes::try_from(sig_slice) else {
+        return false;
+    };
+    verify_domain(approver_pk, APPROVAL_DOMAIN, event_id, &sig_bytes).is_ok()
+}
+
+fn check_admin_auth(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let provided = headers
+        .get("x-nexus-admin-token")
+        .and_then(|v| v.to_str().ok());
+    if provided == Some(expected) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "unauthorized: missing or invalid x-nexus-admin-token header"
+            })),
+        ))
+    }
+}
+
+fn parse_env_or_arg(flag: &str, env_key: &str, default: &str) -> String {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(idx) = args.iter().position(|a| a == flag) {
+        if let Some(val) = args.get(idx + 1) {
+            return val.clone();
+        }
+    }
+    std::env::var(env_key).unwrap_or_else(|_| default.to_string())
+}
+
+async fn health(State(shared): State<SharedValidator>) -> (StatusCode, Json<serde_json::Value>) {
+    let rt = shared.lock().unwrap();
+    let code = if rt.offline {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    let src = rt.wallets.get("wallet:agent-A").expect("wallet A");
+    (
+        code,
+        Json(serde_json::json!({
+            "id": rt.node.id,
+            "public_key": hex::encode(rt.node.public_key),
+            "policy_id": rt.policy.policy_id,
+            "status": if rt.offline { "offline" } else { "online" },
+            "version": src.version,
+            "current_round": rt.current_round,
+            "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+            "locked_count": rt.node.export_locks().len()
+        })),
+    )
+}
+
+async fn get_state(State(shared): State<SharedValidator>) -> Json<serde_json::Value> {
+    let rt = shared.lock().unwrap();
+    let wallets_json: Vec<serde_json::Value> = rt
+        .wallets
+        .values()
+        .map(|w| {
+            serde_json::json!({
+                "object_id": w.object_id,
+                "version": w.version,
+                "balance_minor": w.balance_minor,
+                "state_commitment": w.commitment().map(hex::encode).unwrap_or_default(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "validator_id": rt.node.id,
+        "current_round": rt.current_round,
+        "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+        "wallets": wallets_json,
+    }))
+}
+
+async fn vote_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<VoteRequest>,
+) -> (StatusCode, Json<VoteResponse>) {
+    let mut rt = shared.lock().unwrap();
+    let id = rt.node.id.clone();
+
+    if rt.offline {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(VoteResponse {
+                validator_id: id,
+                vote: None,
+                round: rt.current_round,
+                status: "unavailable",
+                reason: Some("validator is simulated offline / partitioned".into()),
+            }),
+        );
+    }
+
+    if req.round < rt.current_round {
+        return (
+            StatusCode::CONFLICT,
+            Json(VoteResponse {
+                validator_id: id,
+                vote: None,
+                round: rt.current_round,
+                status: "conflicted",
+                reason: Some(format!(
+                    "stale round {}: validator is at round {}",
+                    req.round, rt.current_round
+                )),
+            }),
+        );
+    }
+
+    // 1. Verify mandatory signed leader proposal BEFORE mutating any state or DB.
+    if let Err(err) = verify_proposal(
+        &req.signed_proposal,
+        req.round,
+        &req.event.event_id,
+        &rt.committee_keys,
+        &rt.committee_ids,
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(VoteResponse {
+                validator_id: id,
+                vote: None,
+                round: req.round,
+                status: "rejected",
+                reason: Some(format!("invalid signed_proposal: {err}")),
+            }),
+        );
+    }
+
+    // 2. Validate TC and safe-node unlock condition WITHOUT mutating round or locks yet.
+    let mut unlock_deadlocked = false;
+    if req.round > rt.current_round {
+        let Some(tc) = &req.timeout_cert else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: rt.current_round,
+                    status: "rejected",
+                    reason: Some(format!(
+                        "advancing round {} -> {} requires a verified TimeoutCertificate",
+                        rt.current_round, req.round
+                    )),
+                }),
+            );
+        };
+        if let Err(err) = verify_timeout_certificate(tc, &rt.committee_keys) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: rt.current_round,
+                    status: "rejected",
+                    reason: Some(format!("invalid TimeoutCertificate: {err}")),
+                }),
+            );
+        }
+        if tc.payload.next_round != req.round {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: rt.current_round,
+                    status: "rejected",
+                    reason: Some("TimeoutCertificate next_round does not match request round".into()),
+                }),
+            );
+        }
+
+        let expected_next_ver = req.event.body.expected_state_version.saturating_add(1);
+        let tc_high_qc = match highest_qc_from_tc(tc) {
+            Ok(q) => q,
+            Err(err) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(VoteResponse {
+                        validator_id: id,
+                        vote: None,
+                        round: req.round,
+                        status: "conflicted",
+                        reason: Some(format!("conflicting QCs in TimeoutCertificate: {err}")),
+                    }),
+                );
+            }
+        };
+
+        for known_qc in [tc_high_qc, rt.highest_qc.as_ref()].into_iter().flatten() {
+            if known_qc.payload.state_version == expected_next_ver
+                && known_qc.payload.event_id != req.event.event_id
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(VoteResponse {
+                        validator_id: id,
+                        vote: None,
+                        round: req.round,
+                        status: "conflicted",
+                        reason: Some(format!(
+                            "safe-node rule violation: QC already exists for v{expected_next_ver} with a different event_id"
+                        )),
+                    }),
+                );
+            }
+        }
+
+        unlock_deadlocked = tc_high_qc
+            .map(|q| q.payload.state_version < expected_next_ver)
+            .unwrap_or(true);
+    }
+
+    let src = match rt.wallets.get(&req.event.body.object_id) {
+        Some(w) => w.clone(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "rejected",
+                    reason: Some(format!("unknown source object {}", req.event.body.object_id)),
+                }),
+            );
+        }
+    };
+    let dest_id = format!("wallet:{}", req.event.body.operation.recipient);
+    let dest = match rt.wallets.get(&dest_id) {
+        Some(w) => w.clone(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "rejected",
+                    reason: Some(format!("unknown destination object {dest_id}")),
+                }),
+            );
+        }
+    };
+
+    let mut parent_qc_commitment = None;
+    if src.version > 0 {
+        let Some(prev_qc) = &req.prev_qc else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "rejected",
+                    reason: Some("missing prev_qc for non-genesis state transition".into()),
+                }),
+            );
+        };
+        if let Err(err) = verify_certificate_for_object(prev_qc, &rt.committee_keys, &src.object_id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "rejected",
+                    reason: Some(format!("invalid prev_qc: {err}")),
+                }),
+            );
+        }
+        let local_commit = src.commitment().unwrap_or([0u8; 32]);
+        if prev_qc.payload.state_version != src.version
+            || prev_qc.payload.next_state_commitment != local_commit
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "conflicted",
+                    reason: Some("prev_qc does not match validator local replicated state".into()),
+                }),
+            );
+        }
+        parent_qc_commitment = prev_qc.commitment().ok();
+    }
+
+    let human_approved = verify_human_approval(
+        &rt.approver_public_key,
+        &req.event.event_id,
+        req.human_approval_sig.as_deref(),
+    );
+
+    let (vote, _next_src, _next_dst) = match rt.node.prepare_atomic_vote_for_round(
+        &src,
+        &dest,
+        &req.event,
+        &rt.policy,
+        req.round,
+        parent_qc_commitment,
+        local_now_unix(),
+        human_approved,
+        unlock_deadlocked,
+    ) {
+        Ok(res) => res,
+        Err(ReceiptStatus::Conflicted(msg)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "conflicted",
+                    reason: Some(msg),
+                }),
+            );
+        }
+        Err(ReceiptStatus::Rejected(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "rejected",
+                    reason: Some(msg),
+                }),
+            );
+        }
+        Err(other) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: None,
+                    round: req.round,
+                    status: "unavailable",
+                    reason: Some(format!("{other:?}")),
+                }),
+            );
+        }
+    };
+
+    // Single atomic SQLite transaction: (optional unlock) + lock + last_lock + current_round.
+    // Fail closed: zero memory mutation and zero returned vote if SQLite fails or conflicts.
+    let lock_ref = LockedVoteRef {
+        state_version: req.event.body.expected_state_version.saturating_add(1),
+        round: req.round,
+        event_id: req.event.event_id,
+    };
+    let next_round = rt.current_round.max(req.round);
+
+    match rt.store.commit_vote_atomic(
+        &id,
+        &req.event.body.object_id,
+        req.event.body.expected_state_version,
+        &req.event.event_id,
+        &lock_ref,
+        next_round,
+        unlock_deadlocked,
+    ) {
+        Ok(()) => {
+            if unlock_deadlocked {
+                rt.node
+                    .release_lock(&req.event.body.object_id, req.event.body.expected_state_version);
+            }
+            rt.node.commit_lock(
+                req.event.body.object_id.clone(),
+                req.event.body.expected_state_version,
+                req.event.event_id,
+            );
+            rt.current_round = next_round;
+            rt.last_lock = Some(lock_ref);
+            (
+                StatusCode::OK,
+                Json(VoteResponse {
+                    validator_id: id,
+                    vote: Some(vote),
+                    round: req.round,
+                    status: "voted",
+                    reason: None,
+                }),
+            )
+        }
+        Err(StorageError::ConflictingLock { .. }) => (
+            StatusCode::CONFLICT,
+            Json(VoteResponse {
+                validator_id: id.clone(),
+                vote: None,
+                round: req.round,
+                status: "conflicted",
+                reason: Some(format!(
+                    "durable lock conflict for {id} at {}@v{}",
+                    req.event.body.object_id, req.event.body.expected_state_version
+                )),
+            }),
+        ),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(VoteResponse {
+                validator_id: id,
+                vote: None,
+                round: req.round,
+                status: "unavailable",
+                reason: Some(format!("failed to persist vote lock (fail-closed): {err}")),
+            }),
+        ),
+    }
+}
+
+async fn commit_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<CommitRequest>,
+) -> (StatusCode, Json<CommitResponse>) {
+    let mut rt = shared.lock().unwrap();
+    let id = rt.node.id.clone();
+
+    let dest_id = format!("wallet:{}", req.event.body.operation.recipient);
+    let Some(src) = rt.wallets.get(&req.event.body.object_id).cloned() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "rejected",
+                version: 0,
+                balance_minor: 0,
+                dest_object_id: dest_id,
+                dest_version: 0,
+                dest_balance_minor: 0,
+                state_commitment: String::new(),
+                current_round: rt.current_round,
+                reason: Some(format!("unknown source object {}", req.event.body.object_id)),
+            }),
+        );
+    };
+    let Some(dest) = rt.wallets.get(&dest_id).cloned() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "rejected",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest_id.clone(),
+                dest_version: 0,
+                dest_balance_minor: 0,
+                state_commitment: src.commitment().map(hex::encode).unwrap_or_default(),
+                current_round: rt.current_round,
+                reason: Some(format!("unknown destination object {dest_id}")),
+            }),
+        );
+    };
+    let local_src_commit = src.commitment().unwrap_or([0u8; 32]);
+
+    if rt.offline {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "unavailable",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest.object_id,
+                dest_version: dest.version,
+                dest_balance_minor: dest.balance_minor,
+                state_commitment: hex::encode(local_src_commit),
+                current_round: rt.current_round,
+                reason: Some("validator is simulated offline / partitioned".into()),
+            }),
+        );
+    }
+
+    // 1. Fail-closed verification of the QC against trusted committee keys AND object_id.
+    if let Err(err) = verify_certificate_for_object(&req.qc, &rt.committee_keys, &src.object_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "rejected",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest.object_id,
+                dest_version: dest.version,
+                dest_balance_minor: dest.balance_minor,
+                state_commitment: hex::encode(local_src_commit),
+                current_round: rt.current_round,
+                reason: Some(format!("invalid QC (fail-closed): {err}")),
+            }),
+        );
+    }
+
+    // 2. Idempotent check if BOTH source & destination commitments are already committed.
+    let local_dst_commit = dest.commitment().unwrap_or([0u8; 32]);
+    if req.qc.payload.state_version == src.version
+        && req.qc.payload.next_state_commitment == local_src_commit
+        && req.qc.payload.dest_next_state_commitment == Some(local_dst_commit)
+    {
+        return (
+            StatusCode::OK,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "already_committed",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest.object_id,
+                dest_version: dest.version,
+                dest_balance_minor: dest.balance_minor,
+                state_commitment: hex::encode(local_src_commit),
+                current_round: rt.current_round,
+                reason: None,
+            }),
+        );
+    }
+
+    // 3. Re-execute BOTH source debit and destination credit deterministically.
+    let human_approved = verify_human_approval(
+        &rt.approver_public_key,
+        &req.event.event_id,
+        req.human_approval_sig.as_deref(),
+    );
+    let next_src = match validate_transition(&src, &req.event, &rt.policy, local_now_unix(), human_approved) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(CommitResponse {
+                    validator_id: id,
+                    status: "rejected",
+                    version: src.version,
+                    balance_minor: src.balance_minor,
+                    dest_object_id: dest.object_id,
+                    dest_version: dest.version,
+                    dest_balance_minor: dest.balance_minor,
+                    state_commitment: hex::encode(local_src_commit),
+                    current_round: rt.current_round,
+                    reason: Some(format!("commit transition rejected locally: {err}")),
+                }),
+            );
+        }
+    };
+    let mut next_dest = dest.clone();
+    next_dest.balance_minor += req.event.body.operation.amount_minor;
+    next_dest.version += 1;
+    next_dest.last_event_id = Some(req.event.event_id);
+
+    let next_src_commit = next_src.commitment().expect("next src commit");
+    let next_dst_commit = next_dest.commitment().expect("next dst commit");
+
+    if req.qc.payload.event_id != req.event.event_id
+        || req.qc.payload.state_version != next_src.version
+        || req.qc.payload.next_state_commitment != next_src_commit
+        || req.qc.payload.dest_object_id.as_deref() != Some(next_dest.object_id.as_str())
+        || req.qc.payload.dest_state_version != Some(next_dest.version)
+        || req.qc.payload.dest_next_state_commitment != Some(next_dst_commit)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "rejected",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest.object_id,
+                dest_version: dest.version,
+                dest_balance_minor: dest.balance_minor,
+                state_commitment: hex::encode(local_src_commit),
+                current_round: rt.current_round,
+                reason: Some("multi-object QC payload does not match local transitions".into()),
+            }),
+        );
+    }
+
+    // Enforce parent_qc_commitment causal ancestry on commit.
+    let expected_parent_qc = if src.version == 0 {
+        None
+    } else {
+        rt.highest_qc.as_ref().and_then(|q| q.commitment().ok())
+    };
+    if src.version > 0 && req.qc.payload.parent_qc_commitment != expected_parent_qc {
+        return (
+            StatusCode::CONFLICT,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "rejected",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest.object_id,
+                dest_version: dest.version,
+                dest_balance_minor: dest.balance_minor,
+                state_commitment: hex::encode(local_src_commit),
+                current_round: rt.current_round,
+                reason: Some("parent_qc_commitment ancestry mismatch".into()),
+            }),
+        );
+    }
+
+    // 4. Atomically persist BOTH wallets + current_round + highest_qc in SQLite.
+    let next_round = rt.current_round.max(req.qc.payload.round.saturating_add(1));
+    if let Err(err) = rt
+        .store
+        .commit_replicated_pair(&next_src, &next_dest, next_round, &req.qc)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "unavailable",
+                version: src.version,
+                balance_minor: src.balance_minor,
+                dest_object_id: dest.object_id,
+                dest_version: dest.version,
+                dest_balance_minor: dest.balance_minor,
+                state_commitment: hex::encode(local_src_commit),
+                current_round: rt.current_round,
+                reason: Some(format!("failed to persist atomic pair: {err}")),
+            }),
+        );
+    }
+
+    let out_src_ver = next_src.version;
+    let out_src_bal = next_src.balance_minor;
+    let out_dst_id = next_dest.object_id.clone();
+    let out_dst_ver = next_dest.version;
+    let out_dst_bal = next_dest.balance_minor;
+
+    rt.wallets.insert(next_src.object_id.clone(), next_src);
+    rt.wallets.insert(next_dest.object_id.clone(), next_dest);
+    rt.current_round = next_round;
+    rt.highest_qc = Some(req.qc);
+
+    (
+        StatusCode::OK,
+        Json(CommitResponse {
+            validator_id: id,
+            status: "committed",
+            version: out_src_ver,
+            balance_minor: out_src_bal,
+            dest_object_id: out_dst_id,
+            dest_version: out_dst_ver,
+            dest_balance_minor: out_dst_bal,
+            state_commitment: hex::encode(next_src_commit),
+            current_round: rt.current_round,
+            reason: None,
+        }),
+    )
+}
+
+/// Atomic timeout endpoint matching TLC `SendTimeout`:
+/// 1. Reports BOTH `highest_qc` AND `last_lock` (closes TLC Bug #1).
+/// 2. Atomically persists `current_round := timed_out_round + 1` in SQLite
+///    BEFORE returning the signed `TimeoutVote` (closes TLC Bug #3).
+async fn timeout_handler(
+    State(shared): State<SharedValidator>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut rt = shared.lock().unwrap();
+    if rt.offline {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "status": "unavailable",
+                "reason": "validator is simulated offline / partitioned"
+            })),
+        );
+    }
+
+    let timed_out_round = rt.current_round;
+    let next_round = timed_out_round.saturating_add(1);
+    let tv = match rt.node.sign_timeout_vote_with_lock(
+        timed_out_round,
+        rt.highest_qc.as_ref(),
+        rt.last_lock.as_ref(),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    // Fail closed: durably persist the advanced round BEFORE returning the timeout vote!
+    if let Err(err) = rt.store.save_consensus_meta("current_round", &next_round) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "status": "unavailable",
+                "reason": format!("failed to persist timeout round advance: {err}")
+            })),
+        );
+    }
+    rt.current_round = next_round;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "validator_id": rt.node.id,
+            "current_round": rt.current_round,
+            "timeout_vote": tv
+        })),
+    )
+}
+
+async fn view_change(
+    State(shared): State<SharedValidator>,
+    headers: HeaderMap,
+    Json(req): Json<ViewChangeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut rt = shared.lock().unwrap();
+    check_admin_auth(&headers, &rt.admin_token)?;
+    if let Err(err) = verify_timeout_certificate(&req.tc, &rt.committee_keys) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("invalid TimeoutCertificate: {err}")
+            })),
+        ));
+    }
+    if req.tc.payload.next_round > rt.current_round {
+        rt.current_round = req.tc.payload.next_round;
+        let _ = rt.store.save_consensus_meta("current_round", &rt.current_round);
+    }
+    Ok(Json(serde_json::json!({
+        "id": rt.node.id,
+        "current_round": rt.current_round,
+        "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+    })))
+}
+
+async fn set_fault(
+    State(shared): State<SharedValidator>,
+    headers: HeaderMap,
+    Json(req): Json<FaultRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut rt = shared.lock().unwrap();
+    check_admin_auth(&headers, &rt.admin_token)?;
+    rt.offline = req.offline;
+    Ok(Json(serde_json::json!({
+        "id": rt.node.id,
+        "status": if rt.offline { "offline" } else { "online" }
+    })))
+}
+
+async fn reset_locks(
+    State(shared): State<SharedValidator>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let mut rt = shared.lock().unwrap();
+    check_admin_auth(&headers, &rt.admin_token)?;
+    rt.store.reset_all().expect("reset validator db");
+    let wallets = genesis_wallets();
+    for w in wallets.values() {
+        rt.store.save_object(w).expect("save genesis wallet");
+    }
+    rt.wallets = wallets;
+    rt.node.load_locks(BTreeMap::new());
+    rt.current_round = 0;
+    rt.highest_qc = None;
+    rt.last_lock = None;
+    rt.offline = false;
+    Ok(Json(serde_json::json!({
+        "id": rt.node.id,
+        "status": "reset"
+    })))
+}
+
+#[tokio::main]
+async fn main() {
+    let id = parse_env_or_arg("--id", "VALIDATOR_ID", "V1");
+    let addr = parse_env_or_arg("--addr", "VALIDATOR_ADDR", "127.0.0.1:9001");
+    let seed_byte: u8 = parse_env_or_arg("--seed", "VALIDATOR_SEED", "11")
+        .parse()
+        .expect("VALIDATOR_SEED must be 0..=255");
+    let default_db = format!("locks_{id}.db");
+    let db_path = parse_env_or_arg("--db", "VALIDATOR_DB", &default_db);
+    let env_mode = std::env::var("NEXUS_ENV").unwrap_or_else(|_| "dev".to_string());
+    let admin_token = match std::env::var("NEXUS_ADMIN_TOKEN") {
+        Ok(tok) if env_mode != "production" || tok != "nexus-local-admin-dev" => tok,
+        _ if env_mode == "production" => {
+            panic!("NEXUS_ADMIN_TOKEN must be explicitly set to a non-default secret in production");
+        }
+        _ => "nexus-local-admin-dev".to_string(),
+    };
+
+    let store = SqliteStore::open(&db_path).expect("open validator db");
+    let mut wallets = genesis_wallets();
+    for (oid, default_obj) in wallets.iter_mut() {
+        match store.load_object(oid).expect("load wallet") {
+            Some(existing) => *default_obj = existing,
+            None => store.save_object(default_obj).expect("save genesis wallet"),
+        }
+    }
+
+    let current_round: u64 = store
+        .load_consensus_meta("current_round")
+        .expect("load current_round")
+        .unwrap_or(0);
+    let highest_qc: Option<QuorumCertificate> = store
+        .load_consensus_meta("highest_qc")
+        .expect("load highest_qc");
+    let last_lock: Option<LockedVoteRef> = store
+        .load_consensus_meta("last_lock")
+        .expect("load last_lock");
+
+    let mut node = ValidatorNode::new(&id, [seed_byte; 32]);
+    let locks = store.load_validator_locks(&id).expect("load validator locks");
+    node.load_locks(locks);
+
+    let (committee_keys, committee_ids) = trusted_committee();
+    let (_, approver_public_key) = keypair_from_seed([99u8; 32]);
+
+    let shared: SharedValidator = Arc::new(Mutex::new(ValidatorRuntime {
+        node,
+        store,
+        wallets,
+        policy: authoritative_policy(),
+        committee_keys,
+        committee_ids,
+        approver_public_key,
+        admin_token,
+        current_round,
+        highest_qc,
+        last_lock,
+        offline: false,
+    }));
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/state", get(get_state))
+        .route("/vote", post(vote_handler))
+        .route("/timeout", post(timeout_handler))
+        .route("/commit", post(commit_handler))
+        .route("/admin/view-change", post(view_change))
+        .route("/admin/fault", post(set_fault))
+        .route("/admin/reset", post(reset_locks))
+        .with_state(shared);
+
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .expect("bind validator address");
+
+    println!("[{id}] listening on http://{addr} (db: {db_path}, round: {current_round})");
+    axum::serve(listener, app).await.expect("serve validator");
+}

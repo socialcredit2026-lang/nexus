@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/canonical-encoding",
+    "crates/crypto",
+    "crates/event-model",
+    "crates/policy-engine",
+    "crates/object-state",
+    "crates/certificates",
+    "crates/storage",
+    "crates/agent-api",
+    "crates/validator-node",
+    "crates/cluster-demo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+axum = "0.8"
+blake3 = "1.5"
+ciborium = "0.2"
+ed25519-dalek = "2.1"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+
+canonical-encoding = { path = "crates/canonical-encoding" }
+crypto = { path = "crates/crypto" }
+event-model = { path = "crates/event-model" }
+policy-engine = { path = "crates/policy-engine" }
+object-state = { path = "crates/object-state" }
+certificates = { path = "crates/certificates" }
+storage = { path = "crates/storage" }
+
+[package]
+name = "nexus-core-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+canonical-encoding.workspace = true
+crypto.workspace = true
+event-model.workspace = true
+policy-engine.workspace = true
+object-state.workspace = true
+certificates.workspace = true
+hex.workspace = true

@@ -1,0 +1,19 @@
+# Rust build artifacts
+/prototype/target/
+
+# Downloaded TLA+ binaries & TLC working state
+/prototype/formal/tools/
+/prototype/formal/states/
+*.bin
+
+# Local SQLite runtime databases
+*.db
+*.db-wal
+*.db-shm
+
+# Release archives (checksum files *.sha256 remain tracked)
+*.zip
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

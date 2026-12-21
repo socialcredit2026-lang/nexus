@@ -1,0 +1,10 @@
+[package]
+name = "canonical-encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ciborium.workspace = true
+serde.workspace = true
+thiserror.workspace = true

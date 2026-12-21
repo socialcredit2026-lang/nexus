@@ -1,0 +1,19 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+certificates.workspace = true
+crypto.workspace = true
+object-state.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+canonical-encoding.workspace = true
+event-model.workspace = true
+policy-engine.workspace = true

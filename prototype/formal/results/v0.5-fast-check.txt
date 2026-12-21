@@ -1,0 +1,18 @@
+NEXUS v0.5 — TLC Model Checking Result (Exhaustive Finite Check)
+Date: 2026-12-21
+Config: NexusConsensus_Fast.cfg (V1..V4, Byzantine={V4}, F=1, QuorumSize=3, Events={A,B}, MaxRound=1, MaxVersion=1)
+Invariants: HonestNonEquivocation, CommitSafety
+
+Result: Model checking completed. No error has been found.
+States generated: 5,278,025
+Distinct states found: 362,784
+Queue remaining: 0
+Search depth: 20
+Duration: 12s
+Exit code: 0
+
+Preserved counterexamples:
+- counterexamples/bug-01-timeout-missing-qc/ (SendTimeout omitted locked[v])
+- counterexamples/bug-02-ambiguous-tc/ (FormTC used CHOOSE on conflicting locks)
+- counterexamples/bug-03-round-not-advanced/ (SendTimeout did not advance round[v] := r + 1)
+- negative-tests/ (NexusConsensus_NEG.tla caught HonestNonEquivocation violation in 1s)
