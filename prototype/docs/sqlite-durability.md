@@ -1,18 +1,28 @@
-# NEXUS Core v0.5 — SQLite Durability & Filesystem Assumptions
+# NEXUS Core v0.6.1 — SQLite Durability & Platform Matrix
 
 SQLite persistence in `crates/storage/src/lib.rs` configures:
 - `journal_mode = WAL`
-- `synchronous = FULL`
-- `TransactionBehavior::Immediate` for atomic state/lock/metadata commits (`commit_vote_atomic`, `commit_replicated_pair`, `commit_atomic_transfer`).
+- `synchronous = FULL` (`PRAGMA synchronous == 2`)
+- `TransactionBehavior::Immediate` for atomic state/lock/epoch commits (`commit_vote_atomic`, `commit_replicated_pair`, `commit_atomic_transfer`, `apply_epoch_transition_atomic`).
 
-## What Is Guaranteed
-- **Process crash atomicity:** If the `validator-node` or `agent-api` process exits or is killed between individual SQL statements inside a transaction, SQLite rolls back the entire transaction upon reopening. No partial `last_lock` / `current_round` / `objects` split state is visible.
-- **No silent write failures:** Callers fail closed (`HTTP 503` / `Err`) whenever SQLite returns an error.
+## Three Levels of Durability Assurance
 
-## What Depends on OS, Filesystem, and Hardware
-The disk restart test (`scenario_5_disk_restart_recovers_all_durable_consensus_state`) closes and reopens the database file normally. It does **not** by itself prove durability under sudden OS panic or power loss. Actual crash-safety under power loss additionally depends on:
-1. The OS faithfully honoring `fsync` / `FlushFileBuffers` calls on both `.db` and `.db-wal`.
-2. The filesystem preserving write-ordering and directory-entry durability on file creation/checkpoint.
-3. The storage device (SSD/NVMe/HDD) actually flushing volatile write caches to non-volatile media when requested.
-4. No external process modifying, truncating, or deleting the `.db-wal` / `.db-shm` sidecar files while the node runs.
-5. Proper `WAL` checkpointing and disk-space monitoring (`SQLITE_FULL` causes fail-closed `HTTP 503` halts).
+| Level | Guarantee | Verification Status (`v0.6.1`) |
+|---|---|---|
+| **1. Logical SQLite Atomicity** | All-or-nothing commit/rollback inside `BEGIN IMMEDIATE` across `epoch_id`, `active_committee_keys`, `prev_committee_keys`, `epoch_history`, `committee_hash`, `current_round`, `highest_qc` | **Verified** via mid-transaction SQLite `ABORT` trigger fault injection (`durability.rs`) |
+| **2. Process Crash Consistency** | Process `kill()`, repeated close/reopen cycles, and torn trailing `-wal` frame recovery without partial state or lost vote locks | **Verified** (`epoch_rotation_live.rs`, `durability.rs`, `conformance.rs`) |
+| **3. Physical Power-Loss Durability** | Sudden kernel panic, power cut, controller/SSD volatile write-cache loss | **NOT proven in software tests alone** — depends on OS/filesystem/hardware below |
+
+## Platform Durability Matrix
+
+| Platform / Filesystem | SQLite Flush Call | Notes & Caveats |
+|---|---|---|
+| **Windows 11 / NTFS** *(current dev/test host)* | `FlushFileBuffers` | Tested for `WAL`, `synchronous=FULL`, `wal_checkpoint(FULL)`, and `integrity_check`. Real power-loss safety still requires NVMe/SSD power-loss protection or disabled volatile write cache. |
+| **Linux / ext4, XFS** *(target validator host)* | `fsync` / `fdatasync` | Requires standard barriers enabled (`barrier=1` / no `nobarrier`). Not yet executed in CI on Linux. |
+| **macOS / APFS** | `F_FULLFSYNC` (when enabled) | `fsync` alone may only flush to drive cache; `PRAGMA fullfsync = ON` recommended for production deployments. |
+
+## Explicit Fail-Closed Rules
+- Any SQLite error during vote locking, timeout round advance, or epoch transition returns `Err` / `HTTP 503` without mutating in-memory state.
+- `verify_epoch_history_chain()` rejects gaps, duplicate entries, non-consecutive epoch steps, and `committee_hash` discontinuities.
+- `verify_integrity()` exposes `PRAGMA integrity_check`; `checkpoint_wal_full()` exposes `PRAGMA wal_checkpoint(FULL)`.
+- No external process may modify, truncate, or delete `.db-wal` / `.db-shm` sidecar files while the validator is running.

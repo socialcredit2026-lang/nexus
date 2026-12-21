@@ -1061,6 +1061,7 @@ name = "validator-node"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "canonical-encoding",
  "certificates",
  "crypto",
  "event-model",

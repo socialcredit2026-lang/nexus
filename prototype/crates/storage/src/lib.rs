@@ -35,6 +35,8 @@ pub enum StorageError {
         requested_from: u64,
         requested_to: u64,
     },
+    #[error("storage integrity check failed: {0}")]
+    IntegrityFailure(String),
 }
 
 /// Outcome of [`SqliteStore::apply_epoch_transition_atomic`].
@@ -553,6 +555,95 @@ impl SqliteStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn journal_mode(&self) -> Result<String, StorageError> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn synchronous_mode(&self) -> Result<i64, StorageError> {
+        let mode: i64 = self
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    /// Run `PRAGMA wal_checkpoint(FULL)` and return `(busy, log_frames, checkpointed_frames)`.
+    pub fn checkpoint_wal_full(&self) -> Result<(i64, i64, i64), StorageError> {
+        let res = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        Ok(res)
+    }
+
+    /// Verify B-tree and page consistency with `PRAGMA integrity_check`.
+    pub fn verify_integrity(&self) -> Result<(), StorageError> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if result.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(StorageError::IntegrityFailure(result))
+        }
+    }
+
+    /// Verify that persisted `epoch_history` forms a contiguous, rollback-free chain
+    /// matching `epoch_id` (and fails closed on corrupted JSON, gaps, or duplicates).
+    pub fn verify_epoch_history_chain(&self) -> Result<usize, StorageError> {
+        let current_epoch = self.load_epoch_id()?;
+        let history: Vec<serde_json::Value> = self
+            .load_consensus_meta("epoch_history")?
+            .unwrap_or_default();
+
+        if current_epoch == 0 && history.is_empty() {
+            return Ok(0);
+        }
+        if history.len() as u64 != current_epoch {
+            return Err(StorageError::IntegrityFailure(format!(
+                "epoch_history length {} does not match persisted epoch_id {}",
+                history.len(),
+                current_epoch
+            )));
+        }
+
+        let mut prev_to_hash: Option<serde_json::Value> = None;
+        for (idx, item) in history.iter().enumerate() {
+            let payload = item.get("payload").unwrap_or(item);
+            let from_epoch = payload
+                .get("from_epoch")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    StorageError::IntegrityFailure(format!("missing from_epoch at index {idx}"))
+                })?;
+            let to_epoch = payload
+                .get("to_epoch")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    StorageError::IntegrityFailure(format!("missing to_epoch at index {idx}"))
+                })?;
+            let expected_from = idx as u64;
+            let expected_to = expected_from.saturating_add(1);
+            if from_epoch != expected_from || to_epoch != expected_to {
+                return Err(StorageError::IntegrityFailure(format!(
+                    "non-contiguous epoch_history at index {idx}: got {from_epoch}->{to_epoch}, expected {expected_from}->{expected_to}"
+                )));
+            }
+            if let (Some(prev_h), Some(curr_from_h)) = (prev_to_hash.as_ref(), payload.get("from_committee_hash")) {
+                if prev_h != curr_from_h {
+                    return Err(StorageError::IntegrityFailure(format!(
+                        "committee_hash discontinuity at index {idx}"
+                    )));
+                }
+            }
+            prev_to_hash = payload.get("to_committee_hash").cloned();
+        }
+        Ok(history.len())
     }
 
     pub fn load_epoch_id(&self) -> Result<u64, StorageError> {
