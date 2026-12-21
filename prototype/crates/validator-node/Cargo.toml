@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+admission.workspace = true
 axum.workspace = true
 certificates.workspace = true
 crypto.workspace = true

@@ -15,6 +15,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use admission::{
+    verify_verified_epoch_transition, CommitteeConfig, VerifiedEpochTransition,
+};
 use certificates::{
     committee_hash, highest_qc_from_tc, leader_for_round, verify_certificate_for_scope,
     verify_epoch_transition_certificate, verify_proposal, verify_qc_for_active_epoch,
@@ -1221,6 +1224,181 @@ async fn epoch_transition_handler(
     )
 }
 
+/// Dual-proof atomic epoch rotation (`POST /epoch/verified-transition`).
+///
+/// Accepts ONLY a `VerifiedEpochTransition` (never a separate caller-supplied
+/// `to_committee_keys`). Independently verifies BOTH:
+///   1. Incoming committee legitimacy via `ElectionProof`
+///   2. Outgoing committee authorization via `EpochTransitionCertificate`
+/// and applies the transition atomically via `apply_epoch_transition_atomic`.
+async fn verified_epoch_transition_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<VerifiedEpochTransition>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut rt = shared.lock().unwrap();
+    let id = rt.node.id.clone();
+
+    if rt.offline {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "unavailable",
+                "reason": "validator is simulated offline / partitioned"
+            })),
+        );
+    }
+
+    let from_epoch = req.etc.payload.from_epoch;
+    let to_epoch = req.etc.payload.to_epoch;
+    let etc_json = match serde_json::to_string(&req.etc) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "validator_id": id,
+                    "status": "rejected",
+                    "reason": err.to_string()
+                })),
+            );
+        }
+    };
+
+    // 1. Idempotency check: exact same ETC already applied at current epoch.
+    if to_epoch == rt.epoch_id {
+        if let Some(last) = rt.epoch_history.last() {
+            if *last == req.etc {
+                let current_hash = committee_hash(&rt.committee_keys)
+                    .map(hex::encode)
+                    .unwrap_or_default();
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "validator_id": id,
+                        "status": "already_applied",
+                        "epoch_id": rt.epoch_id,
+                        "committee_hash": current_hash,
+                        "current_round": rt.current_round,
+                        "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+                    })),
+                );
+            }
+        }
+    }
+
+    // 2. Reject stale replays, rollbacks, and epoch jumps.
+    if from_epoch != rt.epoch_id {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "rejected",
+                "current_epoch": rt.epoch_id,
+                "reason": format!(
+                    "epoch mismatch: ETC from_epoch={} != node current_epoch={}",
+                    from_epoch, rt.epoch_id
+                )
+            })),
+        );
+    }
+
+    // 3. Load authoritative outgoing committee config from local runtime state.
+    let current_keys_snapshot = rt.committee_keys.clone();
+    let max_churn = current_keys_snapshot.len().saturating_sub(1) / 3;
+    let prev_committee =
+        match CommitteeConfig::new(rt.epoch_id, current_keys_snapshot.clone(), max_churn.max(1)) {
+            Ok(c) => c,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "validator_id": id,
+                        "status": "rejected",
+                        "reason": format!("invalid local committee config: {err}")
+                    })),
+                );
+            }
+        };
+
+    // 4. Independent dual-proof verification (ElectionProof + ETC + cross-binding).
+    if let Err(err) = verify_verified_epoch_transition(&req, &prev_committee) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "rejected",
+                "reason": format!("verified epoch transition rejected: {err}")
+            })),
+        );
+    }
+
+    let new_committee_keys = req.election_proof.result.elected_committee.members.clone();
+    let to_hash_hex = hex::encode(req.election_proof.result.committee_hash);
+
+    // 5. Single indivisible SQLite BEGIN IMMEDIATE transaction.
+    match rt.store.apply_epoch_transition_atomic(
+        from_epoch,
+        to_epoch,
+        &current_keys_snapshot,
+        &new_committee_keys,
+        &to_hash_hex,
+        &req.etc,
+        &etc_json,
+    ) {
+        Ok(EpochTransitionApplyResult::AlreadyApplied) => {
+            let current_hash = committee_hash(&rt.committee_keys)
+                .map(hex::encode)
+                .unwrap_or_default();
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "validator_id": id,
+                    "status": "already_applied",
+                    "epoch_id": rt.epoch_id,
+                    "committee_hash": current_hash,
+                    "current_round": rt.current_round,
+                    "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+                })),
+            );
+        }
+        Ok(EpochTransitionApplyResult::Applied) => {}
+        Err(err) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "validator_id": id,
+                    "status": "rejected",
+                    "reason": format!("atomic epoch persistence failed (rolled back): {err}")
+                })),
+            );
+        }
+    }
+
+    // 6. Activate new epoch in memory ONLY after durable SQLite commit succeeded.
+    let new_ids: Vec<String> = new_committee_keys.keys().cloned().collect();
+    rt.prev_committee_keys = Some(current_keys_snapshot);
+    rt.committee_keys = new_committee_keys;
+    rt.committee_ids = new_ids;
+    rt.epoch_id = to_epoch;
+    rt.current_round = 0;
+    rt.highest_qc = None;
+    rt.epoch_history.push(req.etc);
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "validator_id": id,
+            "status": "transitioned",
+            "epoch_id": rt.epoch_id,
+            "committee_hash": to_hash_hex,
+            "replaced_seats": req.election_proof.result.replaced_seats,
+            "current_round": rt.current_round,
+            "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+        })),
+    )
+}
+
 async fn epoch_history_handler(State(shared): State<SharedValidator>) -> Json<serde_json::Value> {
     let rt = shared.lock().unwrap();
     let active_hash = committee_hash(&rt.committee_keys)
@@ -1466,6 +1644,7 @@ async fn main() {
         .route("/commit", post(commit_handler))
         .route("/epoch/vote", post(epoch_vote_handler))
         .route("/epoch/transition", post(epoch_transition_handler))
+        .route("/epoch/verified-transition", post(verified_epoch_transition_handler))
         .route("/epoch/history", get(epoch_history_handler))
         .route("/qc/inspect", post(inspect_qc_handler))
         .route("/tc/inspect", post(inspect_tc_handler))
