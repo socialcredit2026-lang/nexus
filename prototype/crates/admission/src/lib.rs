@@ -13,6 +13,7 @@ pub mod committee;
 pub mod election;
 pub mod evidence;
 pub mod proof;
+pub mod transition;
 pub mod verifier;
 
 pub use candidate::{CandidatePayload, CandidateRegistration};
@@ -23,6 +24,7 @@ pub use election::{
 };
 pub use evidence::{EquivocationEvidence, EquivocationKind};
 pub use proof::{verify_election_proof, ElectionProof};
+pub use transition::{verify_verified_epoch_transition, TransitionError, VerifiedEpochTransition};
 pub use verifier::{
     AdmissionError, AdmissionVerifier, GovernanceApproval, GovernanceApprovalPayload,
     GovernanceQuorumVerifier,
