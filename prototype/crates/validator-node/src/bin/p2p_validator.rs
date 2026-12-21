@@ -32,7 +32,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage::SqliteStore;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use validator_node::p2p_consensus::{P2pConsensusEngine, P2pConsensusMessage, QcDisposition};
+use validator_node::p2p_consensus::{
+    EpochCrashPoint, P2pConsensusEngine, P2pConsensusMessage, QcDisposition,
+};
 
 fn parse_arg(flag: &str, default: &str) -> String {
     let args: Vec<String> = std::env::args().collect();
@@ -185,8 +187,15 @@ impl Runtime {
         self.registry
             .rotate_epoch(new_epoch, self.engine.committee_keys.clone());
         // Close all old-epoch connections so stale sessions cannot cross the epoch boundary.
+        let crash_during_close = self.engine.crash_point == Some(EpochCrashPoint::DuringQuicClose);
         for (_, (conn, _)) in std::mem::take(&mut self.active_conns) {
             conn.close(10u32.into(), b"epoch rotated");
+            if crash_during_close {
+                std::process::exit(137);
+            }
+        }
+        if crash_during_close {
+            std::process::exit(137);
         }
     }
 }
@@ -546,6 +555,7 @@ enum CtlCmd {
     InjectQc { qc: Box<QuorumCertificate>, expected_object_id: String },
     InjectTc { tc: Box<TimeoutCertificate> },
     SyncEpoch { peer_addr: String },
+    SetCrashPoint { point: Option<EpochCrashPoint> },
 }
 
 #[derive(Serialize)]
@@ -852,6 +862,10 @@ async fn handle_ctl(cmd: CtlCmd, ep: &Endpoint, shared: &SharedRt) -> CtlResp {
                 Err(e) => err_json(e),
             }
         }
+        CtlCmd::SetCrashPoint { point } => {
+            shared.lock().unwrap().engine.crash_point = point;
+            ok_json(serde_json::json!({"crash_point_set": true}))
+        }
     }
 }
 
@@ -917,20 +931,30 @@ async fn main() {
         }
     };
 
-    // Match local signing key to the verified active committee if this node holds the elected key.
+    // Match local signing key to the verified active committee.
+    // Fail closed if this validator ID is in the active committee but only holds an old/unauthorized key.
     let mut active_val_seed = [val_seed; 32];
     if let Some(expected_pk) = engine.committee_keys.get(&id).copied() {
-        if let Some(matched) = val_key_pool
+        match val_key_pool
             .iter()
             .copied()
             .find(|s| keypair_from_seed(*s).1 == expected_pk)
         {
-            active_val_seed = matched;
-            let mut rotated_node = ValidatorNode::new(id.clone(), matched);
-            if let Ok(locks) = engine.store.load_validator_locks(&id) {
-                rotated_node.load_locks(locks);
+            Some(matched) => {
+                active_val_seed = matched;
+                let mut rotated_node = ValidatorNode::new(id.clone(), matched);
+                if let Ok(locks) = engine.store.load_validator_locks(&id) {
+                    rotated_node.load_locks(locks);
+                }
+                engine.node = rotated_node;
             }
-            engine.node = rotated_node;
+            None => {
+                eprintln!(
+                    "[{id}] startup refused: local signing key is NOT authorized in verified active committee (epoch {})",
+                    engine.epoch_id
+                );
+                std::process::exit(1);
+            }
         }
     }
 

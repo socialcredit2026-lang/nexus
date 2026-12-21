@@ -34,6 +34,14 @@ use storage::{EpochTransitionApplyResult, SqliteStore};
 
 pub const APPROVAL_DOMAIN: &str = "NEXUS:APPROVAL:v1";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpochCrashPoint {
+    BeforeSqliteCommit,
+    AfterSqliteCommitBeforeMemory,
+    DuringQuicClose,
+    DuringCatchup,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpochTransitionOutcome {
     Transitioned,
@@ -138,6 +146,7 @@ pub struct P2pConsensusEngine {
     pending_elections: BTreeMap<(u64, Digest), ElectionProof>,
     local_epoch_vote: BTreeMap<u64, Digest>,
     events_seen: BTreeMap<Digest, (SignedEvent, Option<Vec<u8>>)>,
+    pub crash_point: Option<EpochCrashPoint>,
 }
 
 impl P2pConsensusEngine {
@@ -278,6 +287,7 @@ impl P2pConsensusEngine {
             pending_elections: BTreeMap::new(),
             local_epoch_vote: BTreeMap::new(),
             events_seen: BTreeMap::new(),
+            crash_point: None,
         })
     }
 
@@ -905,6 +915,10 @@ impl P2pConsensusEngine {
         let mut next_history = self.epoch_history.clone();
         next_history.push(transition.clone());
 
+        if self.crash_point == Some(EpochCrashPoint::BeforeSqliteCommit) {
+            std::process::exit(137);
+        }
+
         let apply_res = self
             .store
             .apply_epoch_transition_atomic(
@@ -920,6 +934,10 @@ impl P2pConsensusEngine {
 
         if apply_res == EpochTransitionApplyResult::AlreadyApplied {
             return Ok(EpochTransitionOutcome::AlreadyApplied);
+        }
+
+        if self.crash_point == Some(EpochCrashPoint::AfterSqliteCommitBeforeMemory) {
+            std::process::exit(137);
         }
 
         // Synchronous in-memory activation point (strictly after SQLite commit).
@@ -967,8 +985,11 @@ impl P2pConsensusEngine {
         transitions: Vec<VerifiedEpochTransition>,
     ) -> Result<Vec<EpochTransitionOutcome>, String> {
         let mut outcomes = Vec::new();
-        for tx in transitions {
+        for (idx, tx) in transitions.into_iter().enumerate() {
             outcomes.push(self.apply_epoch_transition_atomic(&tx)?);
+            if idx == 0 && self.crash_point == Some(EpochCrashPoint::DuringCatchup) {
+                std::process::exit(137);
+            }
         }
         Ok(outcomes)
     }
