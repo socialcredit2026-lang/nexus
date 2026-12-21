@@ -16,3 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 storage.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+canonical-encoding.workspace = true

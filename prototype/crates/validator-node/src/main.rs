@@ -16,9 +16,11 @@ use axum::{
     Json, Router,
 };
 use certificates::{
-    highest_qc_from_tc, leader_for_round, verify_certificate_for_scope, verify_proposal,
-    verify_timeout_certificate_for_epoch, LockedVoteRef, QuorumCertificate, ReceiptStatus,
-    SignedProposal, TimeoutCertificate, ValidatorNode, Vote,
+    committee_hash, highest_qc_from_tc, leader_for_round, verify_certificate_for_scope,
+    verify_epoch_transition_certificate, verify_proposal, verify_qc_for_active_epoch,
+    verify_tc_for_active_epoch, verify_timeout_certificate_for_epoch, EpochQcDisposition,
+    EpochTransitionCertificate, EpochTransitionVote, LockedVoteRef, QuorumCertificate,
+    ReceiptStatus, SignedProposal, TimeoutCertificate, ValidatorNode, Vote,
 };
 use crypto::{keypair_from_seed, verify_domain, PublicKeyBytes, SignatureBytes};
 use event_model::SignedEvent;
@@ -39,6 +41,9 @@ struct ValidatorRuntime {
     policy: AgentPolicy,
     committee_keys: BTreeMap<String, PublicKeyBytes>,
     committee_ids: Vec<String>,
+    prev_committee_keys: Option<BTreeMap<String, PublicKeyBytes>>,
+    signed_epoch_votes: BTreeMap<u64, crypto::Digest>,
+    epoch_history: Vec<EpochTransitionCertificate>,
     approver_public_key: PublicKeyBytes,
     admin_token: String,
     epoch_id: u64,
@@ -99,6 +104,37 @@ struct FaultRequest {
 
 #[derive(Deserialize)]
 struct ViewChangeRequest {
+    tc: TimeoutCertificate,
+}
+
+#[derive(Deserialize)]
+struct EpochVoteRequest {
+    to_committee_keys: BTreeMap<String, PublicKeyBytes>,
+}
+
+#[derive(Serialize)]
+struct EpochVoteResponse {
+    validator_id: String,
+    from_epoch: u64,
+    vote: Option<EpochTransitionVote>,
+    status: &'static str,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EpochTransitionRequest {
+    etc: EpochTransitionCertificate,
+    to_committee_keys: BTreeMap<String, PublicKeyBytes>,
+}
+
+#[derive(Deserialize)]
+struct InspectQcRequest {
+    qc: QuorumCertificate,
+    expected_object_id: String,
+}
+
+#[derive(Deserialize)]
+struct InspectTcRequest {
     tc: TimeoutCertificate,
 }
 
@@ -203,6 +239,7 @@ async fn health(State(shared): State<SharedValidator>) -> (StatusCode, Json<serd
         StatusCode::OK
     };
     let src = rt.wallets.get("wallet:agent-A").expect("wallet A");
+    let c_hash = committee_hash(&rt.committee_keys).map(hex::encode).unwrap_or_default();
     (
         code,
         Json(serde_json::json!({
@@ -211,6 +248,7 @@ async fn health(State(shared): State<SharedValidator>) -> (StatusCode, Json<serd
             "policy_id": rt.policy.policy_id,
             "status": if rt.offline { "offline" } else { "online" },
             "epoch_id": rt.epoch_id,
+            "committee_hash": c_hash,
             "version": src.version,
             "current_round": rt.current_round,
             "leader": leader_for_round(rt.current_round, &rt.committee_ids),
@@ -233,9 +271,11 @@ async fn get_state(State(shared): State<SharedValidator>) -> Json<serde_json::Va
             })
         })
         .collect();
+    let c_hash = committee_hash(&rt.committee_keys).map(hex::encode).unwrap_or_default();
     Json(serde_json::json!({
         "validator_id": rt.node.id,
         "epoch_id": rt.epoch_id,
+        "committee_hash": c_hash,
         "current_round": rt.current_round,
         "leader": leader_for_round(rt.current_round, &rt.committee_ids),
         "wallets": wallets_json,
@@ -886,7 +926,7 @@ async fn view_change(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let mut rt = shared.lock().unwrap();
     check_admin_auth(&headers, &rt.admin_token)?;
-    if let Err(err) = verify_timeout_certificate_for_epoch(&req.tc, &rt.committee_keys, rt.epoch_id) {
+    if let Err(err) = verify_tc_for_active_epoch(&req.tc, rt.epoch_id, &rt.committee_keys) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -903,6 +943,325 @@ async fn view_change(
         "current_round": rt.current_round,
         "leader": leader_for_round(rt.current_round, &rt.committee_ids),
     })))
+}
+
+/// Phase 1 (Propose/Vote): sign an `EpochTransitionVote` for `epoch_id -> epoch_id + 1`.
+/// Rejects conflicting target committees if this node already signed a transition vote
+/// for a different `to_committee_hash` at the same `from_epoch`.
+async fn epoch_vote_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<EpochVoteRequest>,
+) -> (StatusCode, Json<EpochVoteResponse>) {
+    let mut rt = shared.lock().unwrap();
+    let id = rt.node.id.clone();
+
+    if rt.offline {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(EpochVoteResponse {
+                validator_id: id,
+                from_epoch: rt.epoch_id,
+                vote: None,
+                status: "unavailable",
+                reason: Some("validator is simulated offline / partitioned".into()),
+            }),
+        );
+    }
+
+    let from_hash = match committee_hash(&rt.committee_keys) {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(EpochVoteResponse {
+                    validator_id: id,
+                    from_epoch: rt.epoch_id,
+                    vote: None,
+                    status: "rejected",
+                    reason: Some(err.to_string()),
+                }),
+            );
+        }
+    };
+    let to_hash = match committee_hash(&req.to_committee_keys) {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(EpochVoteResponse {
+                    validator_id: id,
+                    from_epoch: rt.epoch_id,
+                    vote: None,
+                    status: "rejected",
+                    reason: Some(format!("invalid target committee: {err}")),
+                }),
+            );
+        }
+    };
+
+    if let Some(prev_hash) = rt.signed_epoch_votes.get(&rt.epoch_id) {
+        if *prev_hash != to_hash {
+            return (
+                StatusCode::CONFLICT,
+                Json(EpochVoteResponse {
+                    validator_id: id,
+                    from_epoch: rt.epoch_id,
+                    vote: None,
+                    status: "conflicted",
+                    reason: Some(
+                        "already signed an epoch transition vote for a different target committee"
+                            .into(),
+                    ),
+                }),
+            );
+        }
+    }
+
+    let vote = match rt.node.sign_epoch_transition(rt.epoch_id, from_hash, to_hash) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(EpochVoteResponse {
+                    validator_id: id,
+                    from_epoch: rt.epoch_id,
+                    vote: None,
+                    status: "rejected",
+                    reason: Some(err.to_string()),
+                }),
+            );
+        }
+    };
+
+    let current_epoch = rt.epoch_id;
+    rt.signed_epoch_votes.insert(current_epoch, to_hash);
+    let _ = rt
+        .store
+        .save_consensus_meta("signed_epoch_votes", &rt.signed_epoch_votes);
+
+    (
+        StatusCode::OK,
+        Json(EpochVoteResponse {
+            validator_id: id,
+            from_epoch: current_epoch,
+            vote: Some(vote),
+            status: "voted",
+            reason: None,
+        }),
+    )
+}
+
+/// Phase 2–4 (Verify -> Atomic Apply -> Activate):
+/// Verifies the full `EpochTransitionCertificate`, persists `epoch_id`, resets `current_round = 0`,
+/// saves `active_committee_keys`, `prev_committee_keys`, and `epoch_history` durably,
+/// and ONLY THEN activates the new epoch in memory.
+async fn epoch_transition_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<EpochTransitionRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut rt = shared.lock().unwrap();
+    let id = rt.node.id.clone();
+
+    if rt.offline {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "unavailable",
+                "reason": "validator is simulated offline / partitioned"
+            })),
+        );
+    }
+
+    // 1. Require exact match on current active epoch (rejects stale/rollback/jump).
+    if req.etc.payload.from_epoch != rt.epoch_id {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "rejected",
+                "current_epoch": rt.epoch_id,
+                "reason": format!(
+                    "epoch mismatch: ETC from_epoch={} != node current_epoch={}",
+                    req.etc.payload.from_epoch, rt.epoch_id
+                )
+            })),
+        );
+    }
+
+    // 2. Cryptographically verify quorum, signatures, committee hashes, and consecutive step.
+    if let Err(err) =
+        verify_epoch_transition_certificate(&req.etc, &rt.committee_keys, &req.to_committee_keys)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "rejected",
+                "reason": format!("invalid EpochTransitionCertificate: {err}")
+            })),
+        );
+    }
+
+    let from_epoch = rt.epoch_id;
+    let to_epoch = req.etc.payload.to_epoch;
+    let to_hash_hex = hex::encode(req.etc.payload.to_committee_hash);
+    let etc_json = match serde_json::to_string(&req.etc) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "validator_id": id,
+                    "status": "rejected",
+                    "reason": err.to_string()
+                })),
+            );
+        }
+    };
+
+    // 3. Persist atomically BEFORE switching in-memory state (fail-closed).
+    if let Err(err) =
+        rt.store
+            .apply_epoch_transition(from_epoch, to_epoch, &to_hash_hex, &etc_json)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "rejected",
+                "reason": format!("atomic epoch persistence failed: {err}")
+            })),
+        );
+    }
+
+    let new_prev_keys = rt.committee_keys.clone();
+    let new_ids: Vec<String> = req.to_committee_keys.keys().cloned().collect();
+    let mut new_history = rt.epoch_history.clone();
+    new_history.push(req.etc);
+
+    if let Err(err) = rt
+        .store
+        .save_consensus_meta("prev_committee_keys", &new_prev_keys)
+        .and_then(|_| {
+            rt.store
+                .save_consensus_meta("active_committee_keys", &req.to_committee_keys)
+        })
+        .and_then(|_| rt.store.save_consensus_meta("epoch_history", &new_history))
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "validator_id": id,
+                "status": "unavailable",
+                "reason": format!("failed to persist rotated committee metadata: {err}")
+            })),
+        );
+    }
+
+    // 4. Activate new epoch in memory only after durable commit succeeded.
+    rt.prev_committee_keys = Some(new_prev_keys);
+    rt.committee_keys = req.to_committee_keys;
+    rt.committee_ids = new_ids;
+    rt.epoch_id = to_epoch;
+    rt.current_round = 0;
+    rt.highest_qc = None;
+    rt.epoch_history = new_history;
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "validator_id": id,
+            "status": "transitioned",
+            "epoch_id": rt.epoch_id,
+            "committee_hash": to_hash_hex,
+            "current_round": rt.current_round,
+            "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+        })),
+    )
+}
+
+async fn epoch_history_handler(State(shared): State<SharedValidator>) -> Json<serde_json::Value> {
+    let rt = shared.lock().unwrap();
+    let active_hash = committee_hash(&rt.committee_keys)
+        .map(hex::encode)
+        .unwrap_or_default();
+    let prev_hash = rt
+        .prev_committee_keys
+        .as_ref()
+        .and_then(|k| committee_hash(k).ok())
+        .map(hex::encode);
+    Json(serde_json::json!({
+        "validator_id": rt.node.id,
+        "epoch_id": rt.epoch_id,
+        "committee_hash": active_hash,
+        "prev_committee_hash": prev_hash,
+        "history": rt.epoch_history,
+    }))
+}
+
+async fn inspect_qc_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<InspectQcRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let rt = shared.lock().unwrap();
+    match verify_qc_for_active_epoch(
+        &req.qc,
+        rt.epoch_id,
+        &rt.committee_keys,
+        rt.prev_committee_keys.as_ref(),
+        &req.expected_object_id,
+    ) {
+        Ok(EpochQcDisposition::ActiveEpoch) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "disposition": "active_epoch",
+                "epoch_id": req.qc.epoch_id,
+            })),
+        ),
+        Ok(EpochQcDisposition::HistoricalOnly { epoch_id }) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "disposition": "historical_only",
+                "epoch_id": epoch_id,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "disposition": "rejected",
+                "reason": err.to_string(),
+            })),
+        ),
+    }
+}
+
+async fn inspect_tc_handler(
+    State(shared): State<SharedValidator>,
+    Json(req): Json<InspectTcRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let rt = shared.lock().unwrap();
+    match verify_tc_for_active_epoch(&req.tc, rt.epoch_id, &rt.committee_keys) {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "accepted": true,
+                "epoch_id": req.tc.epoch_id,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "accepted": false,
+                "reason": err.to_string(),
+            })),
+        ),
+    }
 }
 
 async fn set_fault(
@@ -932,10 +1291,18 @@ async fn reset_locks(
     }
     rt.wallets = wallets;
     rt.node.load_locks(BTreeMap::new());
+    let (default_keys, default_ids) = trusted_committee();
+    rt.committee_keys = default_keys;
+    rt.committee_ids = default_ids;
+    rt.prev_committee_keys = None;
+    rt.signed_epoch_votes.clear();
+    rt.epoch_history.clear();
+    rt.epoch_id = 0;
     rt.current_round = 0;
     rt.highest_qc = None;
     rt.last_lock = None;
     rt.offline = false;
+    let _ = rt.store.save_consensus_meta("epoch_id", &0u64);
     Ok(Json(serde_json::json!({
         "id": rt.node.id,
         "status": "reset"
@@ -1002,7 +1369,27 @@ async fn main() {
     let locks = store.load_validator_locks(&id).expect("load validator locks");
     node.load_locks(locks);
 
-    let (committee_keys, committee_ids) = trusted_committee();
+    let (default_keys, default_ids) = trusted_committee();
+    let committee_keys: BTreeMap<String, PublicKeyBytes> = store
+        .load_consensus_meta("active_committee_keys")
+        .expect("load active_committee_keys")
+        .unwrap_or(default_keys);
+    let committee_ids: Vec<String> = if committee_keys.is_empty() {
+        default_ids
+    } else {
+        committee_keys.keys().cloned().collect()
+    };
+    let prev_committee_keys: Option<BTreeMap<String, PublicKeyBytes>> = store
+        .load_consensus_meta("prev_committee_keys")
+        .expect("load prev_committee_keys");
+    let signed_epoch_votes: BTreeMap<u64, crypto::Digest> = store
+        .load_consensus_meta("signed_epoch_votes")
+        .expect("load signed_epoch_votes")
+        .unwrap_or_default();
+    let epoch_history: Vec<EpochTransitionCertificate> = store
+        .load_consensus_meta("epoch_history")
+        .expect("load epoch_history")
+        .unwrap_or_default();
     let (_, approver_public_key) = keypair_from_seed([99u8; 32]);
 
     let shared: SharedValidator = Arc::new(Mutex::new(ValidatorRuntime {
@@ -1012,6 +1399,9 @@ async fn main() {
         policy: authoritative_policy(),
         committee_keys,
         committee_ids,
+        prev_committee_keys,
+        signed_epoch_votes,
+        epoch_history,
         approver_public_key,
         admin_token,
         epoch_id,
@@ -1027,6 +1417,11 @@ async fn main() {
         .route("/vote", post(vote_handler))
         .route("/timeout", post(timeout_handler))
         .route("/commit", post(commit_handler))
+        .route("/epoch/vote", post(epoch_vote_handler))
+        .route("/epoch/transition", post(epoch_transition_handler))
+        .route("/epoch/history", get(epoch_history_handler))
+        .route("/qc/inspect", post(inspect_qc_handler))
+        .route("/tc/inspect", post(inspect_tc_handler))
         .route("/admin/view-change", post(view_change))
         .route("/admin/fault", post(set_fault))
         .route("/admin/reset", post(reset_locks))
