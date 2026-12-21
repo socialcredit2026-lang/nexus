@@ -34,6 +34,7 @@ fn committee(base_seed: u8) -> (Vec<ValidatorNode>, BTreeMap<String, PublicKeyBy
 fn sign_qc(
     base_seed: u8,
     voters: &[usize],
+    epoch_id: u64,
     object_id: &str,
     state_version: u64,
     round: u64,
@@ -42,6 +43,7 @@ fn sign_qc(
     parent_qc_commitment: Option<[u8; 32]>,
 ) -> QuorumCertificate {
     let payload = VotePayload {
+        epoch_id,
         object_id: object_id.into(),
         state_version,
         round,
@@ -66,6 +68,7 @@ fn sign_qc(
         })
         .collect();
     QuorumCertificate {
+        epoch_id,
         payload,
         quorum_threshold: 3,
         committee_size: 4,
@@ -92,7 +95,7 @@ fn scenario_1_vote_before_timeout_reports_lock() {
 
     // Timeout vote embeds the recovered lock.
     let tv = nodes[0]
-        .sign_timeout_vote_with_lock(0, None, Some(&recovered_lock))
+        .sign_timeout_vote_with_lock(0, 0, None, Some(&recovered_lock))
         .unwrap();
     assert_eq!(tv.locked_event, Some(lock_a));
     assert_eq!(tv.payload.next_round, 1);
@@ -121,7 +124,7 @@ fn scenario_3_delayed_qc_after_timeout_preserves_monotonic_round() {
     store.save_consensus_meta("current_round", &2u64).unwrap();
 
     // Delayed QC(A) from round 0 arrives later.
-    let delayed_qc = sign_qc(11, &[0, 1, 2], "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
+    let delayed_qc = sign_qc(11, &[0, 1, 2], 0, "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
     let src = ObjectState::new("wallet:agent-A", pk_a, "TEST-USD", 9_500);
     let dst = ObjectState::new("wallet:agent-B", pk_b, "TEST-USD", 500);
 
@@ -183,7 +186,7 @@ fn scenario_5_disk_restart_recovers_all_durable_consensus_state() {
         round: 0,
         event_id: [0xAA; 32],
     };
-    let qc = sign_qc(11, &[0, 1, 2], "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
+    let qc = sign_qc(11, &[0, 1, 2], 0, "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
 
     {
         let mut store = SqliteStore::open(&path).unwrap();
@@ -229,11 +232,12 @@ fn scenario_6_tc_with_conflicting_locks_is_rejected() {
         event_id: [0xBB; 32],
     };
 
-    let tv1 = nodes[0].sign_timeout_vote_with_lock(0, None, Some(&lock_b)).unwrap();
-    let tv2 = nodes[1].sign_timeout_vote_with_lock(0, None, Some(&lock_a)).unwrap();
-    let tv3 = nodes[2].sign_timeout_vote_with_lock(0, None, Some(&lock_b)).unwrap();
+    let tv1 = nodes[0].sign_timeout_vote_with_lock(0, 0, None, Some(&lock_b)).unwrap();
+    let tv2 = nodes[1].sign_timeout_vote_with_lock(0, 0, None, Some(&lock_a)).unwrap();
+    let tv3 = nodes[2].sign_timeout_vote_with_lock(0, 0, None, Some(&lock_b)).unwrap();
 
     let tc = TimeoutCertificate {
+        epoch_id: 0,
         payload: tv1.payload.clone(),
         committee_size: 4,
         quorum_threshold: 3,
@@ -258,13 +262,14 @@ fn scenario_7_child_qc_with_valid_parent_but_unauthorized_committee_is_rejected(
     epochs.insert(0u64, keys_e0);
     epochs.insert(1u64, keys_e1);
 
-    let genesis = sign_qc(11, &[0, 1, 2], "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
+    let genesis = sign_qc(11, &[0, 1, 2], 0, "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
     let parent_commit = genesis.commitment().unwrap();
 
     // Child has a VALID parent_qc_commitment, but is signed by unauthorized keys (epoch 0 instead of epoch 1).
     let rogue_child = sign_qc(
         11,
         &[0, 1, 2],
+        1,
         "wallet:agent-A",
         2,
         1,

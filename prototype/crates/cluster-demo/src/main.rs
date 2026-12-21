@@ -243,6 +243,7 @@ async fn run_round(
 
     let signed_proposal = ValidatorNode::new(leader, [leader_seed(leader); 32])
         .sign_proposal(
+            0,
             round,
             &event.body.object_id,
             event.body.expected_state_version,
@@ -283,6 +284,7 @@ async fn run_round(
 
     if votes.len() >= QUORUM {
         let qc = QuorumCertificate {
+            epoch_id: 0,
             payload: votes[0].payload.clone(),
             quorum_threshold: QUORUM,
             committee_size: COMMITTEE_SIZE,
@@ -414,6 +416,7 @@ async fn main() {
     let t_v2 = ValidatorNode::new("V2", [12u8; 32]).sign_timeout_vote(2, Some(&qc2)).unwrap();
     let t_v3 = ValidatorNode::new("V3", [13u8; 32]).sign_timeout_vote(2, Some(&qc2)).unwrap();
     let tc_2_to_3 = TimeoutCertificate {
+        epoch_id: 0,
         payload: t_v1.payload.clone(),
         committee_size: COMMITTEE_SIZE,
         quorum_threshold: QUORUM,
@@ -457,7 +460,7 @@ async fn main() {
 
     // 1. Unauthorized leader check (V4 signs a proposal in round=0 where leader is V1)
     let forged_prop = ValidatorNode::new("V4", [14u8; 32])
-        .sign_proposal(0, &tx_a.body.object_id, tx_a.body.expected_state_version, tx_a.event_id)
+        .sign_proposal(0, 0, &tx_a.body.object_id, tx_a.body.expected_state_version, tx_a.event_id)
         .unwrap();
     let bad_leader_body = serde_json::to_string(&VoteRequest {
         event: &tx_a,
@@ -476,7 +479,7 @@ async fn main() {
 
     // 2. Partition 1 ({V1, V2}) votes & durably locks transition A
     let prop_a = ValidatorNode::new("V1", [11u8; 32])
-        .sign_proposal(0, &tx_a.body.object_id, tx_a.body.expected_state_version, tx_a.event_id)
+        .sign_proposal(0, 0, &tx_a.body.object_id, tx_a.body.expected_state_version, tx_a.event_id)
         .unwrap();
     let req_a = serde_json::to_string(&VoteRequest {
         event: &tx_a,
@@ -498,7 +501,7 @@ async fn main() {
 
     // 3. Partition 2 ({V3, V4}) votes & durably locks conflicting transition B
     let prop_b = ValidatorNode::new("V1", [11u8; 32])
-        .sign_proposal(0, &tx_b.body.object_id, tx_b.body.expected_state_version, tx_b.event_id)
+        .sign_proposal(0, 0, &tx_b.body.object_id, tx_b.body.expected_state_version, tx_b.event_id)
         .unwrap();
     let req_b = serde_json::to_string(&VoteRequest {
         event: &tx_b,
@@ -546,6 +549,7 @@ async fn main() {
     let st_v2 = ValidatorNode::new("V2", [12u8; 32]).sign_timeout_vote(0, None).unwrap();
     let st_v3 = ValidatorNode::new("V3", [13u8; 32]).sign_timeout_vote(0, None).unwrap();
     let tc_0_to_1 = TimeoutCertificate {
+        epoch_id: 0,
         payload: st_v1.payload.clone(),
         committee_size: COMMITTEE_SIZE,
         quorum_threshold: QUORUM,

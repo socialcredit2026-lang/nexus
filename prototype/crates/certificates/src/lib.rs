@@ -24,9 +24,10 @@ pub struct LockedVoteRef {
     pub event_id: Digest,
 }
 
-/// Authenticated leader proposal envelope bound to `(round, event_id)`.
+/// Authenticated leader proposal envelope bound to `(epoch_id, round, event_id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalPayload {
+    pub epoch_id: u64,
     pub round: u64,
     pub proposer_id: String,
     pub object_id: String,
@@ -44,6 +45,7 @@ pub struct SignedProposal {
 /// Each validator independently embeds its OWN `highest_qc` (verified in the TC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutPayload {
+    pub epoch_id: u64,
     pub timed_out_round: u64,
     pub next_round: u64,
 }
@@ -68,6 +70,7 @@ pub struct TimeoutVote {
 /// Verifiable Timeout / View-Change Certificate (`2f + 1` signed timeout votes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeoutCertificate {
+    pub epoch_id: u64,
     pub payload: TimeoutPayload,
     pub committee_size: usize,
     pub quorum_threshold: usize,
@@ -76,6 +79,7 @@ pub struct TimeoutCertificate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VotePayload {
+    pub epoch_id: u64,
     pub object_id: String,
     pub state_version: u64,
     pub round: u64,
@@ -99,6 +103,7 @@ pub struct Vote {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuorumCertificate {
+    pub epoch_id: u64,
     pub payload: VotePayload,
     pub quorum_threshold: usize,
     pub committee_size: usize,
@@ -152,6 +157,8 @@ pub enum CertificateError {
     ConflictingQuorumCertificates { state_version: u64, round: u64 },
     #[error("certificate object_id mismatch: expected {expected}, got {got}")]
     ObjectIdMismatch { expected: String, got: String },
+    #[error("epoch mismatch: declared {declared}, expected {expected}")]
+    EpochMismatch { declared: u64, expected: u64 },
     #[error("invalid vote signature from validator: {0}")]
     InvalidVoteSignature(String),
     #[error("encoding error: {0}")]
@@ -226,6 +233,7 @@ impl ValidatorNode {
             .map_err(|e| ReceiptStatus::Rejected(e.to_string()))?;
 
         let payload = VotePayload {
+            epoch_id: 0,
             object_id: state.object_id.clone(),
             state_version: next_state.version,
             round,
@@ -257,6 +265,7 @@ impl ValidatorNode {
         dest_state: &ObjectState,
         event: &SignedEvent,
         policy: &AgentPolicy,
+        epoch_id: u64,
         round: u64,
         parent_qc_commitment: Option<Digest>,
         now_unix: u64,
@@ -294,6 +303,7 @@ impl ValidatorNode {
             .map_err(|e| ReceiptStatus::Rejected(e.to_string()))?;
 
         let payload = VotePayload {
+            epoch_id,
             object_id: source_state.object_id.clone(),
             state_version: next_source.version,
             round,
@@ -316,15 +326,17 @@ impl ValidatorNode {
         Ok((vote, next_source, next_dest))
     }
 
-    /// Sign an authenticated proposal envelope as the leader of `round`.
+    /// Sign an authenticated proposal envelope as the leader of `(epoch_id, round)`.
     pub fn sign_proposal(
         &self,
+        epoch_id: u64,
         round: u64,
         object_id: &str,
         expected_state_version: u64,
         event_id: Digest,
     ) -> Result<SignedProposal, CertificateError> {
         let payload = ProposalPayload {
+            epoch_id,
             round,
             proposer_id: self.id.clone(),
             object_id: object_id.to_string(),
@@ -347,16 +359,18 @@ impl ValidatorNode {
         timed_out_round: u64,
         highest_qc: Option<&QuorumCertificate>,
     ) -> Result<TimeoutVote, CertificateError> {
-        self.sign_timeout_vote_with_lock(timed_out_round, highest_qc, None)
+        self.sign_timeout_vote_with_lock(0, timed_out_round, highest_qc, None)
     }
 
     pub fn sign_timeout_vote_with_lock(
         &self,
+        epoch_id: u64,
         timed_out_round: u64,
         highest_qc: Option<&QuorumCertificate>,
         locked_event: Option<&LockedVoteRef>,
     ) -> Result<TimeoutVote, CertificateError> {
         let payload = TimeoutPayload {
+            epoch_id,
             timed_out_round,
             next_round: timed_out_round.saturating_add(1),
         };
@@ -465,6 +479,7 @@ impl LocalCommittee {
         if votes.len() >= needed {
             let payload = votes[0].payload.clone();
             let qc = QuorumCertificate {
+                epoch_id: payload.epoch_id,
                 payload,
                 quorum_threshold: needed,
                 committee_size: self.validators.len(),
@@ -517,6 +532,12 @@ pub fn verify_certificate(
     let trusted_n = committee_keys.len();
     let trusted_q = trusted_quorum(trusted_n)?;
 
+    if qc.epoch_id != qc.payload.epoch_id {
+        return Err(CertificateError::EpochMismatch {
+            declared: qc.epoch_id,
+            expected: qc.payload.epoch_id,
+        });
+    }
     if qc.committee_size != trusted_n {
         return Err(CertificateError::CommitteeSizeMismatch {
             declared: qc.committee_size,
@@ -561,14 +582,21 @@ pub fn verify_certificate(
     Ok(())
 }
 
-/// Verify that a `SignedProposal` was genuinely signed by the authorized leader for `round`.
+/// Verify that a `SignedProposal` was genuinely signed by the authorized leader for `(expected_epoch, expected_round)`.
 pub fn verify_proposal(
     proposal: &SignedProposal,
+    expected_epoch: u64,
     expected_round: u64,
     expected_event_id: &Digest,
     committee_keys: &BTreeMap<String, PublicKeyBytes>,
     committee_ids: &[String],
 ) -> Result<(), CertificateError> {
+    if proposal.payload.epoch_id != expected_epoch {
+        return Err(CertificateError::EpochMismatch {
+            declared: proposal.payload.epoch_id,
+            expected: expected_epoch,
+        });
+    }
     if proposal.payload.round != expected_round || proposal.payload.event_id != *expected_event_id {
         return Err(CertificateError::PayloadMismatch);
     }
@@ -649,6 +677,12 @@ pub fn verify_timeout_certificate(
             trusted: trusted_q,
         });
     }
+    if tc.epoch_id != tc.payload.epoch_id {
+        return Err(CertificateError::EpochMismatch {
+            declared: tc.epoch_id,
+            expected: tc.payload.epoch_id,
+        });
+    }
     if tc.payload.next_round != tc.payload.timed_out_round.saturating_add(1) {
         return Err(CertificateError::PayloadMismatch);
     }
@@ -667,10 +701,22 @@ pub fn verify_timeout_certificate(
         if !seen.insert(vote.validator_id.clone()) {
             return Err(CertificateError::DuplicateVote(vote.validator_id.clone()));
         }
+        if vote.payload.epoch_id != tc.epoch_id {
+            return Err(CertificateError::EpochMismatch {
+                declared: vote.payload.epoch_id,
+                expected: tc.epoch_id,
+            });
+        }
         if vote.payload != tc.payload {
             return Err(CertificateError::PayloadMismatch);
         }
         if let Some(ref embedded_qc) = vote.highest_qc {
+            if embedded_qc.epoch_id > tc.epoch_id {
+                return Err(CertificateError::EpochMismatch {
+                    declared: embedded_qc.epoch_id,
+                    expected: tc.epoch_id,
+                });
+            }
             verify_certificate(embedded_qc, committee_keys)?;
         }
         let body = TimeoutVoteBody {
@@ -732,21 +778,27 @@ pub fn verify_qc_chain_with_epochs(
             "unknown epoch {genesis_epoch}"
         )));
     };
-    verify_certificate_for_object(genesis_qc, genesis_keys, expected_object_id)?;
+    verify_certificate_for_scope(genesis_qc, genesis_keys, expected_object_id, *genesis_epoch)?;
     if genesis_qc.payload.state_version != 1 || genesis_qc.payload.parent_qc_commitment.is_some() {
         return Err(CertificateError::PayloadMismatch);
     }
 
     // Recursive verification of every subsequent link with its epoch's authorized committee.
     for pair in chain.windows(2) {
-        let (parent_qc, _parent_epoch) = &pair[0];
+        let (parent_qc, parent_epoch) = &pair[0];
         let (child_qc, child_epoch) = &pair[1];
+        if child_epoch < parent_epoch {
+            return Err(CertificateError::EpochMismatch {
+                declared: *child_epoch,
+                expected: *parent_epoch,
+            });
+        }
         let Some(child_keys) = epoch_committees.get(child_epoch) else {
             return Err(CertificateError::UnknownValidator(format!(
                 "unknown epoch {child_epoch}"
             )));
         };
-        verify_certificate_for_object(child_qc, child_keys, expected_object_id)?;
+        verify_certificate_for_scope(child_qc, child_keys, expected_object_id, *child_epoch)?;
         if child_qc.payload.state_version != parent_qc.payload.state_version.saturating_add(1) {
             return Err(CertificateError::PayloadMismatch);
         }
@@ -779,6 +831,39 @@ pub fn verify_qc_ancestry(
         Some(actual) if actual == expected_commit => Ok(()),
         _ => Err(CertificateError::PayloadMismatch),
     }
+}
+
+/// Verify that a QC strictly belongs to `expected_object_id`, `expected_epoch_id`, and trusted committee.
+pub fn verify_certificate_for_scope(
+    qc: &QuorumCertificate,
+    committee_keys: &BTreeMap<String, PublicKeyBytes>,
+    expected_object_id: &str,
+    expected_epoch_id: u64,
+) -> Result<(), CertificateError> {
+    verify_certificate_for_object(qc, committee_keys, expected_object_id)?;
+    if qc.epoch_id != expected_epoch_id {
+        return Err(CertificateError::EpochMismatch {
+            declared: qc.epoch_id,
+            expected: expected_epoch_id,
+        });
+    }
+    Ok(())
+}
+
+/// Verify that a TimeoutCertificate strictly belongs to `expected_epoch_id` and trusted committee.
+pub fn verify_timeout_certificate_for_epoch(
+    tc: &TimeoutCertificate,
+    committee_keys: &BTreeMap<String, PublicKeyBytes>,
+    expected_epoch_id: u64,
+) -> Result<(), CertificateError> {
+    verify_timeout_certificate(tc, committee_keys)?;
+    if tc.epoch_id != expected_epoch_id {
+        return Err(CertificateError::EpochMismatch {
+            declared: tc.epoch_id,
+            expected: expected_epoch_id,
+        });
+    }
+    Ok(())
 }
 
 /// Verify that a QC strictly belongs to `expected_object_id` and the trusted committee.
@@ -817,6 +902,7 @@ mod tests {
         let tv3 = v3.sign_timeout_vote(2, None).unwrap();
 
         let bad_tc = TimeoutCertificate {
+            epoch_id: 0,
             payload: tv1.payload.clone(),
             committee_size: 4,
             quorum_threshold: 3,
@@ -825,6 +911,7 @@ mod tests {
         assert!(verify_timeout_certificate(&bad_tc, &keys).is_err());
 
         let good_tc = TimeoutCertificate {
+            epoch_id: 0,
             payload: tv1.payload.clone(),
             committee_size: 4,
             quorum_threshold: 3,
@@ -846,6 +933,7 @@ mod tests {
         }
 
         let payload = VotePayload {
+            epoch_id: 0,
             object_id: "wallet:agent-A".into(),
             state_version: 1,
             round: 0,
@@ -867,6 +955,7 @@ mod tests {
 
         // Attacker lies and claims quorum_threshold = 1 with only 1 valid vote.
         let forged = QuorumCertificate {
+            epoch_id: 0,
             payload,
             quorum_threshold: 1,
             committee_size: 4,

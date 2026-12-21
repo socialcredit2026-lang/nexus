@@ -326,6 +326,7 @@ mod tests {
             votes_a.push(vote);
         }
         let qc_a = QuorumCertificate {
+            epoch_id: 0,
             payload: votes_a[0].payload.clone(),
             quorum_threshold: 3,
             committee_size: 4,
@@ -339,6 +340,7 @@ mod tests {
         let tv2 = committee.validators[1].sign_timeout_vote(0, Some(&qc_a)).unwrap();
         let tv4 = committee.validators[3].sign_timeout_vote(0, None).unwrap(); // delayed node
         let tc = TimeoutCertificate {
+            epoch_id: 0,
             payload: tv1.payload.clone(),
             committee_size: 4,
             quorum_threshold: 3,

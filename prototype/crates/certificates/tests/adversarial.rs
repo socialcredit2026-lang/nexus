@@ -40,6 +40,7 @@ fn sign_qc(
     next_commit: [u8; 32],
 ) -> QuorumCertificate {
     let payload = VotePayload {
+        epoch_id: 0,
         object_id: object_id.into(),
         state_version,
         round,
@@ -68,6 +69,7 @@ fn sign_qc(
         })
         .collect();
     QuorumCertificate {
+        epoch_id: 0,
         payload,
         quorum_threshold: 3,
         committee_size: 4,
@@ -86,6 +88,7 @@ fn tc_detects_conflicting_qcs_at_same_round() {
     let tv3 = nodes[2].sign_timeout_vote(0, None).unwrap();
 
     let tc = TimeoutCertificate {
+        epoch_id: 0,
         payload: tv1.payload.clone(),
         committee_size: 4,
         quorum_threshold: 3,
@@ -120,6 +123,7 @@ fn tc_selects_highest_qc_out_of_order() {
     let tv3 = nodes[2].sign_timeout_vote(2, Some(&qc_r0)).unwrap();
 
     let tc = TimeoutCertificate {
+        epoch_id: 0,
         payload: tv1.payload.clone(),
         committee_size: 4,
         quorum_threshold: 3,
@@ -142,6 +146,7 @@ fn tc_rejects_embedded_qc_with_forged_threshold() {
     let tv3 = nodes[2].sign_timeout_vote(0, None).unwrap();
 
     let tc = TimeoutCertificate {
+        epoch_id: 0,
         payload: tv1.payload.clone(),
         committee_size: 4,
         quorum_threshold: 3,
@@ -196,16 +201,17 @@ fn tc_rejects_conflicting_locked_events_at_same_round() {
 
     // Mirrors TLC Bug #2: V1 and V3 locked on B, V2 locked on A -> MUST fail closed.
     let tv1 = nodes[0]
-        .sign_timeout_vote_with_lock(0, None, Some(&lock_b))
+        .sign_timeout_vote_with_lock(0, 0, None, Some(&lock_b))
         .unwrap();
     let tv2 = nodes[1]
-        .sign_timeout_vote_with_lock(0, None, Some(&lock_a))
+        .sign_timeout_vote_with_lock(0, 0, None, Some(&lock_a))
         .unwrap();
     let tv3 = nodes[2]
-        .sign_timeout_vote_with_lock(0, None, Some(&lock_b))
+        .sign_timeout_vote_with_lock(0, 0, None, Some(&lock_b))
         .unwrap();
 
     let tc = TimeoutCertificate {
+        epoch_id: 0,
         payload: tv1.payload.clone(),
         committee_size: 4,
         quorum_threshold: 3,
@@ -236,6 +242,7 @@ fn qc_chain_rejects_invalid_parent_cases() {
     let (nodes, keys) = committee();
     let sign_child = |parent_opt, ver, obj: &str, ev: [u8; 32], commit: [u8; 32]| {
         let payload = VotePayload {
+            epoch_id: 0,
             object_id: obj.into(),
             state_version: ver,
             round: 1,
@@ -261,6 +268,7 @@ fn qc_chain_rejects_invalid_parent_cases() {
             })
             .collect();
         QuorumCertificate {
+            epoch_id: 0,
             payload,
             quorum_threshold: 3,
             committee_size: 4,
@@ -324,6 +332,7 @@ fn qc_chain_verifies_recursively_and_enforces_epoch_committees() {
 
     // Build a valid v2 child signed by epoch 1 committee extending genesis v1 (epoch 0).
     let p2 = VotePayload {
+        epoch_id: 1,
         object_id: "wallet:agent-A".into(),
         state_version: 2,
         round: 1,
@@ -348,6 +357,7 @@ fn qc_chain_verifies_recursively_and_enforces_epoch_committees() {
         })
         .collect();
     let qc2_valid_e1 = QuorumCertificate {
+        epoch_id: 1,
         payload: p2.clone(),
         quorum_threshold: 3,
         committee_size: 4,
@@ -376,6 +386,7 @@ fn qc_chain_verifies_recursively_and_enforces_epoch_committees() {
         })
         .collect();
     let qc2_retired_keys = QuorumCertificate {
+        epoch_id: 1,
         payload: p2,
         quorum_threshold: 3,
         committee_size: 4,
@@ -387,4 +398,49 @@ fn qc_chain_verifies_recursively_and_enforces_epoch_committees() {
         "wallet:agent-A"
     )
     .is_err());
+}
+
+#[test]
+fn qc_tc_and_proposal_reject_cross_epoch_replay_even_with_same_keys() {
+    use certificates::{
+        verify_certificate_for_scope, verify_proposal, verify_timeout_certificate_for_epoch,
+    };
+
+    let (nodes, keys) = committee();
+    let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+
+    // 1. Valid epoch-0 QC replayed against expected epoch 1 with IDENTICAL committee keys MUST fail.
+    let qc_e0 = sign_qc(&nodes, &[0, 1, 2], "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32]);
+    assert!(verify_certificate_for_scope(&qc_e0, &keys, "wallet:agent-A", 0).is_ok());
+    assert!(matches!(
+        verify_certificate_for_scope(&qc_e0, &keys, "wallet:agent-A", 1),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
+
+    // 2. Valid epoch-0 TC replayed against expected epoch 1 MUST fail.
+    let tv1 = nodes[0].sign_timeout_vote_with_lock(0, 0, None, None).unwrap();
+    let tv2 = nodes[1].sign_timeout_vote_with_lock(0, 0, None, None).unwrap();
+    let tv3 = nodes[2].sign_timeout_vote_with_lock(0, 0, None, None).unwrap();
+    let tc_e0 = TimeoutCertificate {
+        epoch_id: 0,
+        payload: tv1.payload.clone(),
+        committee_size: 4,
+        quorum_threshold: 3,
+        votes: vec![tv1, tv2, tv3],
+    };
+    assert!(verify_timeout_certificate_for_epoch(&tc_e0, &keys, 0).is_ok());
+    assert!(matches!(
+        verify_timeout_certificate_for_epoch(&tc_e0, &keys, 1),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
+
+    // 3. Valid epoch-0 SignedProposal replayed against expected epoch 1 MUST fail.
+    let prop_e0 = nodes[0]
+        .sign_proposal(0, 0, "wallet:agent-A", 0, [0xAA; 32])
+        .unwrap();
+    assert!(verify_proposal(&prop_e0, 0, 0, &[0xAA; 32], &keys, &ids).is_ok());
+    assert!(matches!(
+        verify_proposal(&prop_e0, 1, 0, &[0xAA; 32], &keys, &ids),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
 }

@@ -16,9 +16,9 @@ use axum::{
     Json, Router,
 };
 use certificates::{
-    highest_qc_from_tc, leader_for_round, verify_certificate_for_object, verify_proposal,
-    verify_timeout_certificate, LockedVoteRef, QuorumCertificate, ReceiptStatus, SignedProposal,
-    TimeoutCertificate, ValidatorNode, Vote,
+    highest_qc_from_tc, leader_for_round, verify_certificate_for_scope, verify_proposal,
+    verify_timeout_certificate_for_epoch, LockedVoteRef, QuorumCertificate, ReceiptStatus,
+    SignedProposal, TimeoutCertificate, ValidatorNode, Vote,
 };
 use crypto::{keypair_from_seed, verify_domain, PublicKeyBytes, SignatureBytes};
 use event_model::SignedEvent;
@@ -41,6 +41,7 @@ struct ValidatorRuntime {
     committee_ids: Vec<String>,
     approver_public_key: PublicKeyBytes,
     admin_token: String,
+    epoch_id: u64,
     current_round: u64,
     highest_qc: Option<QuorumCertificate>,
     last_lock: Option<LockedVoteRef>,
@@ -209,6 +210,7 @@ async fn health(State(shared): State<SharedValidator>) -> (StatusCode, Json<serd
             "public_key": hex::encode(rt.node.public_key),
             "policy_id": rt.policy.policy_id,
             "status": if rt.offline { "offline" } else { "online" },
+            "epoch_id": rt.epoch_id,
             "version": src.version,
             "current_round": rt.current_round,
             "leader": leader_for_round(rt.current_round, &rt.committee_ids),
@@ -233,6 +235,7 @@ async fn get_state(State(shared): State<SharedValidator>) -> Json<serde_json::Va
         .collect();
     Json(serde_json::json!({
         "validator_id": rt.node.id,
+        "epoch_id": rt.epoch_id,
         "current_round": rt.current_round,
         "leader": leader_for_round(rt.current_round, &rt.committee_ids),
         "wallets": wallets_json,
@@ -275,9 +278,10 @@ async fn vote_handler(
         );
     }
 
-    // 1. Verify mandatory signed leader proposal BEFORE mutating any state or DB.
+    // 1. Verify mandatory signed leader proposal for (epoch_id, round) BEFORE mutating any state or DB.
     if let Err(err) = verify_proposal(
         &req.signed_proposal,
+        rt.epoch_id,
         req.round,
         &req.event.event_id,
         &rt.committee_keys,
@@ -313,7 +317,7 @@ async fn vote_handler(
                 }),
             );
         };
-        if let Err(err) = verify_timeout_certificate(tc, &rt.committee_keys) {
+        if let Err(err) = verify_timeout_certificate_for_epoch(tc, &rt.committee_keys, rt.epoch_id) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(VoteResponse {
@@ -425,7 +429,7 @@ async fn vote_handler(
                 }),
             );
         };
-        if let Err(err) = verify_certificate_for_object(prev_qc, &rt.committee_keys, &src.object_id) {
+        if let Err(err) = verify_certificate_for_scope(prev_qc, &rt.committee_keys, &src.object_id, rt.epoch_id) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(VoteResponse {
@@ -466,6 +470,7 @@ async fn vote_handler(
         &dest,
         &req.event,
         &rt.policy,
+        rt.epoch_id,
         req.round,
         parent_qc_commitment,
         local_now_unix(),
@@ -640,8 +645,8 @@ async fn commit_handler(
         );
     }
 
-    // 1. Fail-closed verification of the QC against trusted committee keys AND object_id.
-    if let Err(err) = verify_certificate_for_object(&req.qc, &rt.committee_keys, &src.object_id) {
+    // 1. Fail-closed verification of the QC against trusted committee keys, object_id, AND epoch_id.
+    if let Err(err) = verify_certificate_for_scope(&req.qc, &rt.committee_keys, &src.object_id, rt.epoch_id) {
         return (
             StatusCode::BAD_REQUEST,
             Json(CommitResponse {
@@ -837,6 +842,7 @@ async fn timeout_handler(
     let timed_out_round = rt.current_round;
     let next_round = timed_out_round.saturating_add(1);
     let tv = match rt.node.sign_timeout_vote_with_lock(
+        rt.epoch_id,
         timed_out_round,
         rt.highest_qc.as_ref(),
         rt.last_lock.as_ref(),
@@ -880,7 +886,7 @@ async fn view_change(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let mut rt = shared.lock().unwrap();
     check_admin_auth(&headers, &rt.admin_token)?;
-    if let Err(err) = verify_timeout_certificate(&req.tc, &rt.committee_keys) {
+    if let Err(err) = verify_timeout_certificate_for_epoch(&req.tc, &rt.committee_keys, rt.epoch_id) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -945,6 +951,9 @@ async fn main() {
         .expect("VALIDATOR_SEED must be 0..=255");
     let default_db = format!("locks_{id}.db");
     let db_path = parse_env_or_arg("--db", "VALIDATOR_DB", &default_db);
+    let epoch_id: u64 = parse_env_or_arg("--epoch", "NEXUS_EPOCH", "0")
+        .parse()
+        .expect("NEXUS_EPOCH must be a u64");
     let env_mode = std::env::var("NEXUS_ENV").unwrap_or_else(|_| "dev".to_string());
     let admin_token = match std::env::var("NEXUS_ADMIN_TOKEN") {
         Ok(tok) if env_mode != "production" || tok != "nexus-local-admin-dev" => tok,
@@ -990,6 +999,7 @@ async fn main() {
         committee_ids,
         approver_public_key,
         admin_token,
+        epoch_id,
         current_round,
         highest_qc,
         last_lock,
