@@ -654,6 +654,7 @@ dependencies = [
  "crypto",
  "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

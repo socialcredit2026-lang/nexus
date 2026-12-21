@@ -32,4 +32,20 @@ pub enum NetworkError {
     DuplicateEnvelope,
     #[error("duplicate or replayed (peer, nonce) detected")]
     DuplicateNonce,
+    #[error("per-peer rate limit exceeded")]
+    RateLimitExceeded,
+    #[error("maximum peer registry capacity reached ({0})")]
+    MaxPeersReached(usize),
+    #[error("maximum concurrent connections reached ({0})")]
+    MaxConnectionsReached(usize),
+    #[error("peer validator identity is not authorized in current epoch")]
+    UnauthorizedValidator,
+    #[error("peer key has been revoked or superseded by rotation")]
+    RevokedPeer,
+    #[error("handshake failed: {0}")]
+    HandshakeFailed(String),
+    #[error("transport I/O error: {0}")]
+    Io(String),
+    #[error("operation timed out")]
+    Timeout,
 }
