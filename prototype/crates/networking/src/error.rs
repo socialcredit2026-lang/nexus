@@ -48,4 +48,12 @@ pub enum NetworkError {
     Io(String),
     #[error("operation timed out")]
     Timeout,
+    #[error("inbound queue is full (backpressure cap {0})")]
+    QueueFull(usize),
+    #[error("peer is not authenticated in current epoch")]
+    UnauthenticatedPeer,
+    #[error("peer is temporarily penalized due to low score ({0})")]
+    PeerPenalized(i64),
+    #[error("message TTL / hop limit exceeded")]
+    TtlExceeded,
 }
