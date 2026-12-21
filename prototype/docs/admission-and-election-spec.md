@@ -87,7 +87,18 @@ Before writing any Rust code or selecting a Sybil-resistance family, the project
 - **Phase 1 (Current → `v0.7`):** Implement the **mechanism-neutral** `AdmissionVerifier` + `Elect(E_e, S_e)` + `ElectionProof` embedded in `EpochTransitionCertificate` using **Option 2** (verifiable multi-party governance with churn bound and `EquivocationEvidence`) as the first concrete adapter.
 - **Phase 2 (Later):** Swap or compose the `AdmissionVerifier` adapter with an objective permissionless resource model (Family A, B, or D) once economic/threat modeling is complete.
 
-> **Decision status:** `OPEN` — awaiting explicit owner selection between Option 1, Option 2, or Option 3 before writing `v0.7` Rust code.
+> **Decision status:** `ACCEPTED — Option 3 (Progressive Admission Architecture)`
+>
+> **Architecture:** Replaceable two-phase adapter design (never permanently permissioned by inertia):
+> - **Phase A (`v0.7`):** Distributed permissioned adapter behind the abstract `AdmissionVerifier` interface (multi-party governance quorum, no single admin, deterministic `Elect(E_e, S_e)`, independently verifiable `ElectionProof`).
+> - **Phase B (Permissionless Evolution):** Swap or compose `AdmissionVerifier` with objective verifiable-resource adapters without modifying consensus safety rules or mandating a native token.
+>
+> **Three Non-Negotiable Constraints:**
+> 1. **Strict separation of admission vs. election:** Being admitted does not guarantee election; being elected does not automatically grant authority to admit others.
+> 2. **Non-manipulable election seed:** `S_e` must be unpredictable before registration cutoff `C_join`, unbiasable by any single participant, and publicly verifiable after finalization.
+> 3. **No retroactive election rewrite:** Once finalized for epoch `e`, neither the outgoing nor the incoming committee can retroactively alter `(E_e, S_e, Committee_{e+1})`.
+>
+> **Explicit Sybil Disclaimer:** Distributed permissioned governance does **not** solve Sybil resistance in general — it explicitly shifts the trust assumption to governance quorum honesty and independence.
 
 ---
 
