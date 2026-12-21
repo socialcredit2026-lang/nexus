@@ -10,16 +10,19 @@
 //! The loopback control socket (`--ctl-addr`) strictly triggers local actions / reads status
 //! and NEVER forms QCs, TCs, or decides commits.
 
+use admission::{ElectionProof, VerifiedEpochTransition};
+use certificates::{QuorumCertificate, TimeoutCertificate, ValidatorNode};
 use crypto::{keypair_from_seed, PublicKeyBytes};
 use event_model::{EventBody, SignedEvent, TransferOp, PROTOCOL_VERSION};
 use networking::{
-    bind_quic_endpoint, quic_client_handshake, quic_recv_envelope, quic_send_envelope,
-    quic_server_handshake, remote_cert_hash, AllowedCertSet, NetworkMessageKind, PeerId,
-    PeerIdentity, PeerRegistry, PeerStore, QuicPeerCert, SignedEnvelope, ValidatorLink,
+    bind_quic_endpoint, decode_frame, encode_frame, quic_client_handshake, quic_recv_envelope,
+    quic_send_envelope, quic_server_handshake, remote_cert_hash, AllowedCertSet,
+    NetworkMessageKind, PeerId, PeerIdentity, PeerRegistry, PeerStore, QuicPeerCert,
+    SignedEnvelope, ValidatorLink, FRAME_HEADER_LEN, MAX_FRAME_BYTES,
 };
 use object_state::ObjectState;
 use policy_engine::AgentPolicy;
-use quinn::{Connection, Endpoint};
+use quinn::{Connection, Endpoint, RecvStream};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -29,8 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage::SqliteStore;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use validator_node::p2p_consensus::{P2pConsensusEngine, P2pConsensusMessage};
-use certificates::ValidatorNode;
+use validator_node::p2p_consensus::{P2pConsensusEngine, P2pConsensusMessage, QcDisposition};
 
 fn parse_arg(flag: &str, default: &str) -> String {
     let args: Vec<String> = std::env::args().collect();
@@ -40,6 +42,20 @@ fn parse_arg(flag: &str, default: &str) -> String {
         }
     }
     default.to_string()
+}
+
+fn parse_opt_arg(flag: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        return args.get(i + 1).cloned();
+    }
+    None
+}
+
+fn parse_u8_list(s: &str) -> Vec<u8> {
+    s.split(',')
+        .filter_map(|p| p.trim().parse::<u8>().ok())
+        .collect()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -120,6 +136,8 @@ fn now_secs() -> u64 {
 
 struct Runtime {
     id: String,
+    active_val_seed: [u8; 32],
+    val_key_pool: Vec<[u8; 32]>,
     peer_seed: [u8; 32],
     validator_link: ValidatorLink,
     cert: QuicPeerCert,
@@ -133,10 +151,79 @@ struct Runtime {
     env_nonce: u64,
 }
 
+impl Runtime {
+    /// Synchronize transport (`PeerRegistry`, `ValidatorLink`, `active_conns`) and
+    /// local signing key with `self.engine` **inside the same Mutex critical section**.
+    /// Ensures zero split-brain where part of the node uses the old committee and part
+    /// uses the new committee.
+    fn sync_runtime_to_engine(&mut self) {
+        let new_epoch = self.engine.epoch_id;
+        if self.registry.active_epoch() == new_epoch {
+            return;
+        }
+        // Switch local signing key ONLY if the verified new committee elected one of our keys.
+        if let Some(expected_pk) = self.engine.committee_keys.get(&self.id).copied() {
+            if let Some(matched_seed) = self
+                .val_key_pool
+                .iter()
+                .copied()
+                .find(|s| keypair_from_seed(*s).1 == expected_pk)
+            {
+                self.active_val_seed = matched_seed;
+                let mut new_node = ValidatorNode::new(self.id.clone(), matched_seed);
+                if let Ok(locks) = self.engine.store.load_validator_locks(&self.id) {
+                    new_node.load_locks(locks);
+                }
+                self.engine.node = new_node;
+            }
+        }
+        let (vsk, vpk) = keypair_from_seed(self.active_val_seed);
+        let peer_id = PeerIdentity::from_seed(self.peer_seed);
+        if let Ok(link) = ValidatorLink::create(self.id.clone(), &vsk, vpk, &peer_id, new_epoch) {
+            self.validator_link = link;
+        }
+        self.registry
+            .rotate_epoch(new_epoch, self.engine.committee_keys.clone());
+        // Close all old-epoch connections so stale sessions cannot cross the epoch boundary.
+        for (_, (conn, _)) in std::mem::take(&mut self.active_conns) {
+            conn.close(10u32.into(), b"epoch rotated");
+        }
+    }
+}
+
+async fn read_envelope_unverified_epoch(recv: &mut RecvStream) -> Result<SignedEnvelope, String> {
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    recv.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err("invalid frame len".into());
+    }
+    let mut full = Vec::with_capacity(FRAME_HEADER_LEN + len);
+    full.extend_from_slice(&hdr);
+    full.resize(FRAME_HEADER_LEN + len, 0);
+    recv.read_exact(&mut full[FRAME_HEADER_LEN..])
+        .await
+        .map_err(|e| e.to_string())?;
+    decode_frame(&full).map_err(|e| e.to_string())
+}
+
+async fn send_envelope_raw(
+    conn: &Connection,
+    env: &SignedEnvelope,
+) -> Result<(), String> {
+    let frame = encode_frame(env).map_err(|e| e.to_string())?;
+    let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
+    s.write_all(&frame).await.map_err(|e| e.to_string())?;
+    let _ = s.finish();
+    let _ = tokio::time::timeout(Duration::from_millis(250), s.stopped()).await;
+    Ok(())
+}
+
 type SharedRt = Arc<Mutex<Runtime>>;
 
 async fn broadcast_messages(ep: Endpoint, shared: SharedRt, msgs: Vec<P2pConsensusMessage>) {
     for msg in msgs {
+        let is_epoch_commit = matches!(msg, P2pConsensusMessage::EpochTransitionCommit { .. });
         let (targets, peer_seed, local_link, local_cert, epoch_id, auth, env) = {
             let mut rt = shared.lock().unwrap();
             let peer_seed = rt.peer_seed;
@@ -147,9 +234,15 @@ async fn broadcast_messages(ep: Endpoint, shared: SharedRt, msgs: Vec<P2pConsens
                 Ok(b) => b,
                 Err(_) => continue,
             };
+            let env_epoch = match &msg {
+                P2pConsensusMessage::EpochTransitionCommit { from_epoch, .. } => *from_epoch,
+                P2pConsensusMessage::EpochSyncRequest { from_epoch } => *from_epoch,
+                P2pConsensusMessage::EpochSyncResponse { from_epoch, .. } => *from_epoch,
+                _ => rt.engine.epoch_id,
+            };
             let Ok(env) = SignedEnvelope::sign(
                 &local_peer,
-                rt.engine.epoch_id,
+                env_epoch,
                 nonce,
                 now_secs(),
                 msg_kind(&msg),
@@ -197,7 +290,9 @@ async fn broadcast_messages(ep: Endpoint, shared: SharedRt, msgs: Vec<P2pConsens
                 let local_peer = PeerIdentity::from_seed(peer_seed);
                 if let Ok(c) = ep_c.connect(sock, "localhost") {
                     if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_millis(900), c).await {
-                        if let Ok((mut s, mut r)) = conn.open_bi().await {
+                        if is_epoch_commit {
+                            let _ = send_envelope_raw(&conn, &env_c).await;
+                        } else if let Ok((mut s, mut r)) = conn.open_bi().await {
                             if quic_client_handshake(
                                 &conn,
                                 &mut s,
@@ -236,6 +331,62 @@ async fn run_accept_loop(ep: Endpoint, shared: SharedRt) {
             let Ok(conn) = incoming.await else {
                 return;
             };
+            // Spawn cross-epoch mTLS 1.3 uni-stream listener for EpochSyncRequest
+            // and EpochTransitionCommit so lagging nodes can verify & catch up safely.
+            let sh_uni = sh.clone();
+            let conn_uni = conn.clone();
+            tokio::spawn(async move {
+                while let Ok(mut uni_r) = conn_uni.accept_uni().await {
+                    let Ok(env) = read_envelope_unverified_epoch(&mut uni_r).await else {
+                        continue;
+                    };
+                    if env.verify(env.payload.epoch_id).is_err() {
+                        continue;
+                    }
+                    let Ok(msg) =
+                        serde_json::from_slice::<P2pConsensusMessage>(&env.payload.payload_bytes)
+                    else {
+                        continue;
+                    };
+                    match msg {
+                        P2pConsensusMessage::EpochTransitionCommit { transition, .. } => {
+                            let mut rt = sh_uni.lock().unwrap();
+                            if rt.engine.on_epoch_transition_commit(transition).is_ok() {
+                                rt.sync_runtime_to_engine();
+                            }
+                        }
+                        P2pConsensusMessage::EpochSyncRequest { from_epoch } => {
+                            let reply_env = {
+                                let mut rt = sh_uni.lock().unwrap();
+                                let resp_msgs = rt.engine.on_epoch_sync_request(from_epoch);
+                                if let Some(resp_msg) = resp_msgs.into_iter().next() {
+                                    rt.env_nonce += 1;
+                                    let nonce = rt.env_nonce;
+                                    let local_peer = PeerIdentity::from_seed(rt.peer_seed);
+                                    serde_json::to_vec(&resp_msg).ok().and_then(|bytes| {
+                                        SignedEnvelope::sign(
+                                            &local_peer,
+                                            from_epoch,
+                                            nonce,
+                                            now_secs(),
+                                            msg_kind(&resp_msg),
+                                            bytes,
+                                        )
+                                        .ok()
+                                    })
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(renv) = reply_env {
+                                let _ = send_envelope_raw(&conn_uni, &renv).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
             let Ok((mut s, mut r)) = conn.accept_bi().await else {
                 return;
             };
@@ -321,11 +472,53 @@ async fn run_accept_loop(ep: Endpoint, shared: SharedRt) {
                         P2pConsensusMessage::ViewChange { tc } => {
                             rt.engine.on_view_change(&tc).map(|_| vec![])
                         }
-                        P2pConsensusMessage::EpochTransitionProposal { .. }
-                        | P2pConsensusMessage::EpochTransitionVote { .. }
-                        | P2pConsensusMessage::EpochTransitionCommit { .. }
-                        | P2pConsensusMessage::EpochSyncRequest { .. }
-                        | P2pConsensusMessage::EpochSyncResponse { .. } => Ok(vec![]),
+                        P2pConsensusMessage::EpochTransitionProposal {
+                            from_epoch,
+                            to_epoch,
+                            target_committee_hash,
+                            election_proof,
+                        } => {
+                            let res = rt.engine.on_epoch_transition_proposal(
+                                from_epoch,
+                                to_epoch,
+                                target_committee_hash,
+                                election_proof,
+                            );
+                            if res.is_ok() {
+                                rt.sync_runtime_to_engine();
+                            }
+                            res
+                        }
+                        P2pConsensusMessage::EpochTransitionVote { from_epoch, vote } => {
+                            let res = rt.engine.on_epoch_transition_vote(from_epoch, vote);
+                            if res.is_ok() {
+                                rt.sync_runtime_to_engine();
+                            }
+                            res
+                        }
+                        P2pConsensusMessage::EpochTransitionCommit { transition, .. } => {
+                            let res = rt
+                                .engine
+                                .on_epoch_transition_commit(transition)
+                                .map(|_| vec![]);
+                            if res.is_ok() {
+                                rt.sync_runtime_to_engine();
+                            }
+                            res
+                        }
+                        P2pConsensusMessage::EpochSyncRequest { from_epoch } => {
+                            Ok(rt.engine.on_epoch_sync_request(from_epoch))
+                        }
+                        P2pConsensusMessage::EpochSyncResponse { transitions, .. } => {
+                            let res = rt
+                                .engine
+                                .on_epoch_sync_response(transitions)
+                                .map(|_| vec![]);
+                            if res.is_ok() {
+                                rt.sync_runtime_to_engine();
+                            }
+                            res
+                        }
                     };
                     res.unwrap_or_default()
                 };
@@ -348,6 +541,11 @@ enum CtlCmd {
     SetReachable { vids: Option<Vec<String>> },
     Propose { nonce: u64, amount: u64 },
     Timeout,
+    ProposeEpochTransition { election_proof: Box<ElectionProof> },
+    ApplyEpochTransition { transition: Box<VerifiedEpochTransition> },
+    InjectQc { qc: Box<QuorumCertificate>, expected_object_id: String },
+    InjectTc { tc: Box<TimeoutCertificate> },
+    SyncEpoch { peer_addr: String },
 }
 
 #[derive(Serialize)]
@@ -413,6 +611,9 @@ async fn handle_ctl(cmd: CtlCmd, ep: &Endpoint, shared: &SharedRt) -> CtlResp {
                 "id": rt.id,
                 "cert_hash_hex": hex_encode(&rt.cert.cert_hash),
                 "epoch_id": rt.engine.epoch_id,
+                "committee_hash_hex": hex_encode(&rt.engine.committee_hash),
+                "committee_ids": rt.engine.committee_ids,
+                "history_len": rt.engine.epoch_history.len(),
                 "current_round": rt.engine.current_round,
                 "src_balance": wa.balance_minor,
                 "dst_balance": wb.balance_minor,
@@ -487,6 +688,170 @@ async fn handle_ctl(cmd: CtlCmd, ep: &Endpoint, shared: &SharedRt) -> CtlResp {
                 Err(e) => err_json(e),
             }
         }
+        CtlCmd::ProposeEpochTransition { election_proof } => {
+            let res = {
+                let mut rt = shared.lock().unwrap();
+                let r = rt.engine.propose_epoch_transition_local(*election_proof);
+                if r.is_ok() {
+                    rt.sync_runtime_to_engine();
+                }
+                r
+            };
+            match res {
+                Ok(outbound) => {
+                    broadcast_messages(ep.clone(), shared.clone(), outbound).await;
+                    let (epoch_id, ch) = {
+                        let rt = shared.lock().unwrap();
+                        (rt.engine.epoch_id, hex_encode(&rt.engine.committee_hash))
+                    };
+                    ok_json(serde_json::json!({
+                        "proposed": true,
+                        "epoch_id": epoch_id,
+                        "committee_hash_hex": ch,
+                    }))
+                }
+                Err(e) => err_json(e),
+            }
+        }
+        CtlCmd::ApplyEpochTransition { transition } => {
+            let res = {
+                let mut rt = shared.lock().unwrap();
+                let r = rt.engine.on_epoch_transition_commit(*transition);
+                if r.is_ok() {
+                    rt.sync_runtime_to_engine();
+                }
+                r.map(|outcome| {
+                    (
+                        outcome,
+                        rt.engine.epoch_id,
+                        hex_encode(&rt.engine.committee_hash),
+                        rt.engine.epoch_history.len(),
+                    )
+                })
+            };
+            match res {
+                Ok((outcome, epoch_id, ch, hlen)) => ok_json(serde_json::json!({
+                    "outcome": format!("{outcome:?}"),
+                    "epoch_id": epoch_id,
+                    "committee_hash_hex": ch,
+                    "history_len": hlen,
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+        CtlCmd::InjectQc {
+            qc,
+            expected_object_id,
+        } => {
+            let res = shared
+                .lock()
+                .unwrap()
+                .engine
+                .inspect_qc(&qc, &expected_object_id);
+            match res {
+                Ok(QcDisposition::CurrentEpoch) => {
+                    ok_json(serde_json::json!({"disposition": "current_epoch"}))
+                }
+                Ok(QcDisposition::HistoricalOnly { epoch_id }) => ok_json(serde_json::json!({
+                    "disposition": "historical_only",
+                    "epoch_id": epoch_id,
+                })),
+                Err(e) => err_json(e),
+            }
+        }
+        CtlCmd::InjectTc { tc } => {
+            let res = shared.lock().unwrap().engine.inspect_tc(&tc);
+            match res {
+                Ok(()) => ok_json(serde_json::json!({"accepted": true})),
+                Err(e) => err_json(e),
+            }
+        }
+        CtlCmd::SyncEpoch { peer_addr } => {
+            let Ok(sock) = peer_addr.parse::<SocketAddr>() else {
+                return err_json("invalid peer_addr");
+            };
+            let (peer_seed, req_env) = {
+                let mut rt = shared.lock().unwrap();
+                let from_epoch = rt.engine.epoch_id;
+                rt.env_nonce += 1;
+                let nonce = rt.env_nonce;
+                let msg = P2pConsensusMessage::EpochSyncRequest { from_epoch };
+                let payload = match serde_json::to_vec(&msg) {
+                    Ok(b) => b,
+                    Err(e) => return err_json(e.to_string()),
+                };
+                let local_peer = PeerIdentity::from_seed(rt.peer_seed);
+                let env = match SignedEnvelope::sign(
+                    &local_peer,
+                    from_epoch,
+                    nonce,
+                    now_secs(),
+                    msg_kind(&msg),
+                    payload,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => return err_json(e.to_string()),
+                };
+                (rt.peer_seed, env)
+            };
+            let _ = peer_seed;
+            let conn = match tokio::time::timeout(
+                Duration::from_millis(1200),
+                ep.connect(sock, "localhost").map_err(|e| e.to_string()).unwrap(),
+            )
+            .await
+            {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => return err_json(format!("sync connect failed: {e}")),
+                Err(_) => return err_json("sync connect timeout"),
+            };
+            if let Err(e) = send_envelope_raw(&conn, &req_env).await {
+                return err_json(format!("sync send failed: {e}"));
+            }
+            let Ok(Ok(mut uni_r)) =
+                tokio::time::timeout(Duration::from_secs(3), conn.accept_uni()).await
+            else {
+                return err_json("sync response timeout or empty");
+            };
+            let resp_env = match read_envelope_unverified_epoch(&mut uni_r).await {
+                Ok(e) => e,
+                Err(e) => return err_json(format!("sync read failed: {e}")),
+            };
+            if let Err(e) = resp_env.verify(resp_env.payload.epoch_id) {
+                return err_json(format!("invalid sync envelope: {e}"));
+            }
+            let msg: P2pConsensusMessage = match serde_json::from_slice(&resp_env.payload.payload_bytes) {
+                Ok(m) => m,
+                Err(e) => return err_json(format!("invalid sync payload: {e}")),
+            };
+            let P2pConsensusMessage::EpochSyncResponse { transitions, .. } = msg else {
+                return err_json("unexpected sync response message");
+            };
+            let apply_res = {
+                let mut rt = shared.lock().unwrap();
+                let r = rt.engine.on_epoch_sync_response(transitions);
+                if r.is_ok() {
+                    rt.sync_runtime_to_engine();
+                }
+                r.map(|outcomes| {
+                    (
+                        outcomes.len(),
+                        rt.engine.epoch_id,
+                        hex_encode(&rt.engine.committee_hash),
+                        rt.engine.epoch_history.len(),
+                    )
+                })
+            };
+            match apply_res {
+                Ok((applied, epoch_id, ch, hlen)) => ok_json(serde_json::json!({
+                    "applied": applied,
+                    "epoch_id": epoch_id,
+                    "committee_hash_hex": ch,
+                    "history_len": hlen,
+                })),
+                Err(e) => err_json(e),
+            }
+        }
     }
 }
 
@@ -494,8 +859,18 @@ async fn handle_ctl(cmd: CtlCmd, ep: &Endpoint, shared: &SharedRt) -> CtlResp {
 async fn main() {
     let id = parse_arg("--id", "V1");
     let val_seed: u8 = parse_arg("--val-seed", "11").parse().expect("val-seed");
+    let mut val_key_pool: Vec<[u8; 32]> = vec![[val_seed; 32]];
+    if let Some(pool_str) = parse_opt_arg("--val-key-pool") {
+        for b in parse_u8_list(&pool_str) {
+            let s = [b; 32];
+            if !val_key_pool.contains(&s) {
+                val_key_pool.push(s);
+            }
+        }
+    }
     let peer_seed_b: u8 = parse_arg("--peer-seed", "201").parse().expect("peer-seed");
-    let epoch_id: u64 = parse_arg("--epoch", "0").parse().expect("epoch");
+    let expected_epoch: Option<u64> = parse_opt_arg("--epoch")
+        .map(|s| s.parse::<u64>().expect("epoch"));
     let quic_addr: SocketAddr = parse_arg("--quic-addr", "127.0.0.1:19601")
         .parse()
         .expect("quic-addr");
@@ -505,17 +880,10 @@ async fn main() {
     let db_path = PathBuf::from(parse_arg("--db", &format!("p2p_val_{id}.db")));
     let peer_db_path = PathBuf::from(parse_arg("--peer-db", &format!("p2p_peer_{id}.db")));
 
-    let (keys, ids) = committee();
-    let (vsk, vpk) = keypair_from_seed([val_seed; 32]);
+    let (genesis_keys, _genesis_ids) = committee();
     let peer_seed = [peer_seed_b; 32];
-    let peer_identity = PeerIdentity::from_seed(peer_seed);
-    let validator_link =
-        ValidatorLink::create(id.clone(), &vsk, vpk, &peer_identity, epoch_id).expect("link");
     let cert = QuicPeerCert::generate_self_signed("localhost").expect("cert");
     let allowed_certs = AllowedCertSet::new([cert.cert_hash]);
-    let (peer_store, _) =
-        PeerStore::open_or_init(&peer_db_path, epoch_id, keys.clone()).expect("peer store");
-    let registry = PeerRegistry::new(epoch_id, keys.clone(), 16);
 
     let store = SqliteStore::open(&db_path).expect("consensus db");
     store.verify_integrity().expect("integrity check");
@@ -529,20 +897,59 @@ async fn main() {
     let mut node = ValidatorNode::new(id.clone(), [val_seed; 32]);
     node.load_locks(store.load_validator_locks(&id).expect("load locks"));
     let (_, approver_pk) = keypair_from_seed([99u8; 32]);
-    let engine = P2pConsensusEngine::new(
+
+    // Derive active epoch & committee EXCLUSIVELY from verified & persisted SQLite transitions.
+    // Fails fast if --epoch disagrees with the verified persisted epoch.
+    let mut engine = match P2pConsensusEngine::new_verified(
         node,
         store,
         wallets,
         make_policy(),
-        keys,
-        ids,
+        genesis_keys,
         approver_pk,
-        epoch_id,
-    );
+        expected_epoch,
+        1,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[{id}] startup refused: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Match local signing key to the verified active committee if this node holds the elected key.
+    let mut active_val_seed = [val_seed; 32];
+    if let Some(expected_pk) = engine.committee_keys.get(&id).copied() {
+        if let Some(matched) = val_key_pool
+            .iter()
+            .copied()
+            .find(|s| keypair_from_seed(*s).1 == expected_pk)
+        {
+            active_val_seed = matched;
+            let mut rotated_node = ValidatorNode::new(id.clone(), matched);
+            if let Ok(locks) = engine.store.load_validator_locks(&id) {
+                rotated_node.load_locks(locks);
+            }
+            engine.node = rotated_node;
+        }
+    }
+
+    let active_epoch = engine.epoch_id;
+    let active_keys = engine.committee_keys.clone();
+    let (vsk, vpk) = keypair_from_seed(active_val_seed);
+    let peer_identity = PeerIdentity::from_seed(peer_seed);
+    let validator_link =
+        ValidatorLink::create(id.clone(), &vsk, vpk, &peer_identity, active_epoch).expect("link");
+    let (peer_store, _) =
+        PeerStore::open_or_init(&peer_db_path, active_epoch, active_keys.clone())
+            .expect("peer store");
+    let registry = PeerRegistry::new(active_epoch, active_keys, 16);
 
     let ep = bind_quic_endpoint(quic_addr, &cert, &allowed_certs).expect("bind QUIC");
     let shared: SharedRt = Arc::new(Mutex::new(Runtime {
         id: id.clone(),
+        active_val_seed,
+        val_key_pool,
         peer_seed,
         validator_link,
         cert,
