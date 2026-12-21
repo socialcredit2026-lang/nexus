@@ -28,6 +28,7 @@ pub mod limits;
 pub mod message_id;
 pub mod peer;
 pub mod peer_scoring;
+pub mod peer_store;
 pub mod propagation;
 pub mod sync;
 pub mod transport;
@@ -42,7 +43,11 @@ pub use envelope::{
 pub use error::NetworkError;
 pub use framing::{decode_frame, encode_frame, FRAME_HEADER_LEN, MAX_FRAME_BYTES};
 pub use gossip::{ForwardedEnvelope, GossipEngine};
-pub use handshake::{HandshakeAuth, HandshakeHello, HANDSHAKE_DOMAIN};
+pub use handshake::{
+    generate_challenge_nonce, HandshakeAuth, HandshakeHello, HandshakeRole, HandshakeTranscript,
+    DEFAULT_NEGOTIATED_PARAMS, HANDSHAKE_DOMAIN, HANDSHAKE_LINK_DOMAIN,
+    HANDSHAKE_TRANSCRIPT_DOMAIN,
+};
 pub use identity::{
     PeerId, PeerIdentity, ValidatorLink, ValidatorLinkPayload, PEER_ID_DOMAIN,
     VALIDATOR_LINK_DOMAIN,
@@ -52,6 +57,7 @@ pub use limits::{ConnectionBudget, PeerRateLimiter, ResourceLimits};
 pub use message_id::{MessageId, GOSSIP_MSG_ID_DOMAIN};
 pub use peer::{PeerEntry, PeerRegistry, PeerState};
 pub use peer_scoring::{PeerMisbehavior, PeerScorer};
+pub use peer_store::{PeerStore, PeerStoreSnapshot, PEER_STORE_DOMAIN};
 pub use propagation::PropagationPolicy;
 pub use sync::SyncBuffer;
 pub use transport::{client_handshake, recv_envelope, send_envelope, server_handshake};

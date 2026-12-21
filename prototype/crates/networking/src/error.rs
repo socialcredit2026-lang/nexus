@@ -56,4 +56,12 @@ pub enum NetworkError {
     PeerPenalized(i64),
     #[error("message TTL / hop limit exceeded")]
     TtlExceeded,
+    #[error("handshake challenge reused across directions or sessions")]
+    ChallengeReused,
+    #[error("handshake role mismatch")]
+    RoleMismatch,
+    #[error("peer store corrupted or hash mismatch: {0}")]
+    StoreCorrupted(String),
+    #[error("peer store version conflict: expected {expected}, actual {actual}")]
+    VersionConflict { expected: u64, actual: u64 },
 }

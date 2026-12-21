@@ -9,7 +9,9 @@
 use crate::envelope::SignedEnvelope;
 use crate::error::NetworkError;
 use crate::framing::{decode_frame, encode_frame, FRAME_HEADER_LEN, MAX_FRAME_BYTES};
-use crate::handshake::{HandshakeAuth, HandshakeHello};
+use crate::handshake::{
+    HandshakeAuth, HandshakeHello, HandshakeRole, HandshakeTranscript, DEFAULT_NEGOTIATED_PARAMS,
+};
 use crate::identity::{PeerId, PeerIdentity, ValidatorLink};
 use canonical_encoding::{decode_canonical, encode_canonical};
 use crypto::{Digest, PublicKeyBytes};
@@ -79,16 +81,35 @@ pub async fn client_handshake(
         let server_hello: HandshakeHello = read_canonical(stream).await?;
         server_hello.verify(expected_epoch, authorized_validators)?;
 
-        let client_auth = HandshakeAuth::sign_response(
+        let client_transcript = HandshakeTranscript::build(
+            expected_epoch,
+            &hello,
+            &server_hello,
+            DEFAULT_NEGOTIATED_PARAMS,
+            HandshakeRole::Client,
+        )?;
+        let client_auth = HandshakeAuth::sign_transcript(
             local_peer,
             local_link.clone(),
-            expected_epoch,
+            &client_transcript,
             server_hello.challenge_nonce,
         )?;
         write_canonical(stream, &client_auth).await?;
 
+        let server_transcript = HandshakeTranscript::build(
+            expected_epoch,
+            &hello,
+            &server_hello,
+            DEFAULT_NEGOTIATED_PARAMS,
+            HandshakeRole::Server,
+        )?;
         let server_auth: HandshakeAuth = read_canonical(stream).await?;
-        server_auth.verify(expected_epoch, &client_nonce, authorized_validators)?;
+        server_auth.verify_transcript(
+            &server_transcript,
+            expected_epoch,
+            &client_nonce,
+            authorized_validators,
+        )?;
         if server_auth.peer_id != server_hello.peer_id {
             return Err(NetworkError::PeerIdMismatch);
         }
@@ -116,8 +137,16 @@ pub async fn server_handshake(
             HandshakeHello::new(local_peer, local_link.clone(), expected_epoch, server_nonce);
         write_canonical(stream, &server_hello).await?;
 
+        let client_transcript = HandshakeTranscript::build(
+            expected_epoch,
+            &client_hello,
+            &server_hello,
+            DEFAULT_NEGOTIATED_PARAMS,
+            HandshakeRole::Client,
+        )?;
         let client_auth: HandshakeAuth = read_canonical(stream).await?;
-        client_auth.verify(
+        client_auth.verify_transcript(
+            &client_transcript,
             expected_epoch,
             &server_nonce,
             authorized_validators,
@@ -126,10 +155,17 @@ pub async fn server_handshake(
             return Err(NetworkError::PeerIdMismatch);
         }
 
-        let server_auth = HandshakeAuth::sign_response(
+        let server_transcript = HandshakeTranscript::build(
+            expected_epoch,
+            &client_hello,
+            &server_hello,
+            DEFAULT_NEGOTIATED_PARAMS,
+            HandshakeRole::Server,
+        )?;
+        let server_auth = HandshakeAuth::sign_transcript(
             local_peer,
             local_link.clone(),
-            expected_epoch,
+            &server_transcript,
             client_hello.challenge_nonce,
         )?;
         write_canonical(stream, &server_auth).await?;

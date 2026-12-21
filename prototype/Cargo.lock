@@ -652,7 +652,10 @@ version = "0.1.0"
 dependencies = [
  "canonical-encoding",
  "crypto",
+ "getrandom 0.2.17",
+ "rusqlite",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
 ]
