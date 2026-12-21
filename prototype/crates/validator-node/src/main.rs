@@ -54,6 +54,9 @@ struct ValidatorRuntime {
     highest_qc: Option<QuorumCertificate>,
     last_lock: Option<LockedVoteRef>,
     offline: bool,
+    /// When true (`--p2p-only` / `NEXUS_P2P_ONLY=1`), legacy HTTP consensus mutation
+    /// endpoints (`/vote`, `/commit`, `/timeout`) return 403 Forbidden to prevent bypass.
+    p2p_only: bool,
 }
 
 type SharedValidator = Arc<Mutex<ValidatorRuntime>>;
@@ -291,6 +294,19 @@ async fn vote_handler(
 ) -> (StatusCode, Json<VoteResponse>) {
     let mut rt = shared.lock().unwrap();
     let id = rt.node.id.clone();
+
+    if rt.p2p_only {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(VoteResponse {
+                validator_id: id,
+                vote: None,
+                round: rt.current_round,
+                status: "rejected",
+                reason: Some("HTTP /vote disabled in --p2p-only mode".into()),
+            }),
+        );
+    }
 
     if rt.offline {
         return (
@@ -633,6 +649,24 @@ async fn commit_handler(
     let mut rt = shared.lock().unwrap();
     let id = rt.node.id.clone();
 
+    if rt.p2p_only {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(CommitResponse {
+                validator_id: id,
+                status: "rejected",
+                version: 0,
+                balance_minor: 0,
+                dest_object_id: String::new(),
+                dest_version: 0,
+                dest_balance_minor: 0,
+                state_commitment: String::new(),
+                current_round: rt.current_round,
+                reason: Some("HTTP /commit disabled in --p2p-only mode".into()),
+            }),
+        );
+    }
+
     let dest_id = format!("wallet:{}", req.event.body.operation.recipient);
     let Some(src) = rt.wallets.get(&req.event.body.object_id).cloned() else {
         return (
@@ -871,6 +905,16 @@ async fn timeout_handler(
     State(shared): State<SharedValidator>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let mut rt = shared.lock().unwrap();
+    if rt.p2p_only {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "validator_id": rt.node.id,
+                "status": "rejected",
+                "reason": "HTTP /timeout disabled in --p2p-only mode"
+            })),
+        );
+    }
     if rt.offline {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1617,6 +1661,8 @@ async fn main() {
         .unwrap_or_default();
     let (_, approver_public_key) = keypair_from_seed([99u8; 32]);
 
+    let p2p_only = parse_env_or_arg("--p2p-only", "NEXUS_P2P_ONLY", "0") == "1"
+        || std::env::args().any(|a| a == "--p2p-only");
     let shared: SharedValidator = Arc::new(Mutex::new(ValidatorRuntime {
         node,
         store,
@@ -1634,6 +1680,7 @@ async fn main() {
         highest_qc,
         last_lock,
         offline: false,
+        p2p_only,
     }));
 
     let app = Router::new()

@@ -7,10 +7,13 @@ license.workspace = true
 [dependencies]
 admission.workspace = true
 axum.workspace = true
+canonical-encoding.workspace = true
 certificates.workspace = true
 crypto.workspace = true
 event-model.workspace = true
 hex.workspace = true
+networking.workspace = true
+quinn = "0.11"
 object-state.workspace = true
 policy-engine.workspace = true
 serde.workspace = true
