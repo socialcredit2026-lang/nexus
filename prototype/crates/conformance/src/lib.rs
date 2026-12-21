@@ -5,10 +5,15 @@
 //! mutating the TLA+ specification.
 
 pub mod adapter;
+pub mod adversarial;
 pub mod checker;
 pub mod trace;
 
 pub use adapter::{render_tla_trace_module, tla_committee_hash, TraceAdapter, ROGUE_HASH_BASE};
+pub use adversarial::{
+    check_trace_with_mutation, generate_safe_adversarial_corpus, minimize_counterexample,
+    CheckerMutation, DeterministicRng, TransitionCoverage,
+};
 pub use checker::{
     check_trace, verify_trace_completeness, CheckReport, ConformanceError, EtcCert, EtcVoteMsg,
     QcMsg, TlaEpochModel, VoteMsg,
