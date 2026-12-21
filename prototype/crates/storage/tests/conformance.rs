@@ -279,3 +279,62 @@ fn scenario_7_child_qc_with_valid_parent_but_unauthorized_committee_is_rejected(
     );
     assert!(verify_qc_chain_with_epochs(&[(genesis, 0), (rogue_child, 1)], &epochs, "wallet:agent-A").is_err());
 }
+
+#[test]
+fn scenario_8_epoch_transition_persists_and_rejects_rollback_and_jump() {
+    let path = std::env::temp_dir().join(format!("nexus_epoch_transition_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.load_epoch_id().unwrap(), 0);
+        store.save_consensus_meta("current_round", &5u64).unwrap();
+
+        // Advance 0 -> 1 atomically; resets current_round to 0.
+        store
+            .apply_epoch_transition(0, 1, "committee-hash-e1", "{\"etc\":true}")
+            .unwrap();
+        assert_eq!(store.load_epoch_id().unwrap(), 1);
+        assert_eq!(
+            store.load_consensus_meta::<u64>("current_round").unwrap(),
+            Some(0)
+        );
+    }
+
+    // Reopen from disk and confirm persistence + rollback/jump rejection.
+    {
+        let mut reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(reopened.load_epoch_id().unwrap(), 1);
+        assert_eq!(
+            reopened
+                .load_consensus_meta::<String>("committee_hash")
+                .unwrap()
+                .as_deref(),
+            Some("committee-hash-e1")
+        );
+
+        // Rollback 1 -> 0 MUST fail closed.
+        assert!(matches!(
+            reopened.apply_epoch_transition(1, 0, "committee-hash-e0", "{}"),
+            Err(storage::StorageError::InvalidEpochTransition {
+                current: 1,
+                requested_from: 1,
+                requested_to: 0
+            })
+        ));
+        // Jump 1 -> 3 MUST fail closed.
+        assert!(matches!(
+            reopened.apply_epoch_transition(1, 3, "committee-hash-e3", "{}"),
+            Err(storage::StorageError::InvalidEpochTransition {
+                current: 1,
+                requested_from: 1,
+                requested_to: 3
+            })
+        ));
+        // Persisted epoch stays untouched at 1.
+        assert_eq!(reopened.load_epoch_id().unwrap(), 1);
+    }
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}

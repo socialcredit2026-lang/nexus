@@ -982,6 +982,66 @@ pub fn verify_certificate_for_scope(
     Ok(())
 }
 
+/// Disposition of a QC when evaluated relative to a node's active epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpochQcDisposition {
+    /// Valid under the currently active epoch and committee; may advance active state.
+    ActiveEpoch,
+    /// Valid under the immediately preceding epoch (`active_epoch - 1`) and its committee;
+    /// MUST be treated as read-only historical/ancestry proof and MUST NOT advance active
+    /// state, rounds, or locks.
+    HistoricalOnly { epoch_id: u64 },
+}
+
+/// Evaluate a QC under explicit delayed-QC epoch rules:
+/// - `qc.epoch_id == active_epoch`: verified against `active_committee` -> `ActiveEpoch`.
+/// - `qc.epoch_id + 1 == active_epoch`: verified against `prev_committee` -> `HistoricalOnly`.
+/// - Older stale epochs, future epochs, or missing `prev_committee` -> `Err(EpochMismatch)`.
+pub fn verify_qc_for_active_epoch(
+    qc: &QuorumCertificate,
+    active_epoch: u64,
+    active_committee: &BTreeMap<String, PublicKeyBytes>,
+    prev_committee: Option<&BTreeMap<String, PublicKeyBytes>>,
+    expected_object_id: &str,
+) -> Result<EpochQcDisposition, CertificateError> {
+    if qc.epoch_id == active_epoch {
+        verify_certificate_for_scope(qc, active_committee, expected_object_id, active_epoch)?;
+        return Ok(EpochQcDisposition::ActiveEpoch);
+    }
+    if active_epoch > 0 && qc.epoch_id == active_epoch - 1 {
+        let Some(prev_keys) = prev_committee else {
+            return Err(CertificateError::EpochMismatch {
+                declared: qc.epoch_id,
+                expected: active_epoch,
+            });
+        };
+        verify_certificate_for_scope(qc, prev_keys, expected_object_id, qc.epoch_id)?;
+        return Ok(EpochQcDisposition::HistoricalOnly {
+            epoch_id: qc.epoch_id,
+        });
+    }
+    Err(CertificateError::EpochMismatch {
+        declared: qc.epoch_id,
+        expected: active_epoch,
+    })
+}
+
+/// Strict rule for delayed/future TimeoutCertificates:
+/// a TC from ANY epoch other than `active_epoch` is unconditionally rejected.
+pub fn verify_tc_for_active_epoch(
+    tc: &TimeoutCertificate,
+    active_epoch: u64,
+    active_committee: &BTreeMap<String, PublicKeyBytes>,
+) -> Result<(), CertificateError> {
+    if tc.epoch_id != active_epoch {
+        return Err(CertificateError::EpochMismatch {
+            declared: tc.epoch_id,
+            expected: active_epoch,
+        });
+    }
+    verify_timeout_certificate_for_epoch(tc, active_committee, active_epoch)
+}
+
 /// Verify that a TimeoutCertificate strictly belongs to `expected_epoch_id` and trusted committee.
 pub fn verify_timeout_certificate_for_epoch(
     tc: &TimeoutCertificate,

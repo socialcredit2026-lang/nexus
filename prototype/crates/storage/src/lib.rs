@@ -29,6 +29,12 @@ pub enum StorageError {
         object_id: String,
         state_version: u64,
     },
+    #[error("invalid epoch transition: current={current}, requested_from={requested_from}, requested_to={requested_to}")]
+    InvalidEpochTransition {
+        current: u64,
+        requested_from: u64,
+        requested_to: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,6 +542,66 @@ impl SqliteStore {
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![qc_json],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_epoch_id(&self) -> Result<u64, StorageError> {
+        Ok(self.load_consensus_meta::<u64>("epoch_id")?.unwrap_or(0))
+    }
+
+    /// Atomically apply a verified `EpochTransitionCertificate`:
+    /// - rejects stale/wrong `expected_from_epoch`
+    /// - rejects epoch jumps (`to_epoch > current + 1`) and rollbacks (`to_epoch <= current`)
+    /// - updates `epoch_id`, resets `current_round = 0`, and records `committee_hash` + ETC JSON
+    ///   in a single `BEGIN IMMEDIATE` transaction.
+    pub fn apply_epoch_transition(
+        &mut self,
+        expected_from_epoch: u64,
+        to_epoch: u64,
+        committee_hash_hex: &str,
+        etc_json: &str,
+    ) -> Result<(), StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_json: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM consensus_meta WHERE key = 'epoch_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current: u64 = match current_json {
+            Some(s) => serde_json::from_str(&s)?,
+            None => 0,
+        };
+        if current != expected_from_epoch || to_epoch != current.saturating_add(1) {
+            return Err(StorageError::InvalidEpochTransition {
+                current,
+                requested_from: expected_from_epoch,
+                requested_to: to_epoch,
+            });
+        }
+
+        let epoch_json = serde_json::to_string(&to_epoch)?;
+        let round_json = serde_json::to_string(&0u64)?;
+        let hash_json = serde_json::to_string(&committee_hash_hex)?;
+        let etc_meta_json = serde_json::to_string(&etc_json)?;
+
+        for (k, v) in [
+            ("epoch_id", epoch_json),
+            ("current_round", round_json),
+            ("committee_hash", hash_json),
+            ("last_etc_json", etc_meta_json),
+        ] {
+            tx.execute(
+                "INSERT INTO consensus_meta (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![k, v],
+            )?;
+        }
+
         tx.commit()?;
         Ok(())
     }

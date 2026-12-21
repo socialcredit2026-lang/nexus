@@ -532,3 +532,153 @@ fn epoch_transition_certificate_enforces_consecutive_and_committee_hash() {
         Err(CertificateError::EpochMismatch { declared: 2, expected: 1 })
     ));
 }
+
+#[test]
+fn delayed_qc_tc_and_epoch_rollback_rules() {
+    use certificates::{
+        committee_hash, verify_certificate_for_scope, verify_epoch_transition_certificate,
+        verify_qc_chain_with_epochs, verify_qc_for_active_epoch, verify_tc_for_active_epoch,
+        EpochQcDisposition, EpochTransitionCertificate,
+    };
+
+    let (nodes_e0, keys_e0) = committee();
+    let mut keys_e1 = BTreeMap::new();
+    let mut nodes_e1 = Vec::new();
+    for i in 0..4 {
+        let id = format!("V{}", i + 1);
+        let node = ValidatorNode::new(&id, [80u8 + i as u8; 32]);
+        keys_e1.insert(id, node.public_key);
+        nodes_e1.push(node);
+    }
+
+    // 1. Delayed QC from epoch 0 evaluated at active epoch 1:
+    //    - Rejected as an active-epoch QC via verify_certificate_for_scope
+    //    - Accepted ONLY as HistoricalOnly when prev_committee is supplied
+    //    - Rejected when prev_committee is missing or at epoch 2 (too old)
+    let delayed_qc_e0 = sign_qc(&nodes_e0, &[0, 1, 2], "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32]);
+    assert!(matches!(
+        verify_certificate_for_scope(&delayed_qc_e0, &keys_e0, "wallet:agent-A", 1),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
+    assert_eq!(
+        verify_qc_for_active_epoch(&delayed_qc_e0, 1, &keys_e1, Some(&keys_e0), "wallet:agent-A").unwrap(),
+        EpochQcDisposition::HistoricalOnly { epoch_id: 0 }
+    );
+    assert!(matches!(
+        verify_qc_for_active_epoch(&delayed_qc_e0, 1, &keys_e1, None, "wallet:agent-A"),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
+    assert!(matches!(
+        verify_qc_for_active_epoch(&delayed_qc_e0, 2, &keys_e1, Some(&keys_e0), "wallet:agent-A"),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 2 })
+    ));
+
+    // 2. Delayed TC from epoch 0 submitted during active epoch 1 -> ALWAYS rejected.
+    let tv0 = nodes_e0[0].sign_timeout_vote_with_lock(0, 0, None, None).unwrap();
+    let tv1 = nodes_e0[1].sign_timeout_vote_with_lock(0, 0, None, None).unwrap();
+    let tv2 = nodes_e0[2].sign_timeout_vote_with_lock(0, 0, None, None).unwrap();
+    let delayed_tc_e0 = TimeoutCertificate {
+        epoch_id: 0,
+        payload: tv0.payload.clone(),
+        committee_size: 4,
+        quorum_threshold: 3,
+        votes: vec![tv0, tv1, tv2],
+    };
+    assert!(matches!(
+        verify_tc_for_active_epoch(&delayed_tc_e0, 1, &keys_e1),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
+    assert!(matches!(
+        verify_tc_for_active_epoch(&delayed_tc_e0, 1, &keys_e0),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 1 })
+    ));
+
+    // 3. Epoch rollback (1 -> 0) in ETC -> MUST fail.
+    let hash_e0 = committee_hash(&keys_e0).unwrap();
+    let hash_e1 = committee_hash(&keys_e1).unwrap();
+    let rb0 = nodes_e1[0].sign_epoch_transition(1, hash_e1, hash_e0).unwrap();
+    let rb1 = nodes_e1[1].sign_epoch_transition(1, hash_e1, hash_e0).unwrap();
+    let rb2 = nodes_e1[2].sign_epoch_transition(1, hash_e1, hash_e0).unwrap();
+    let mut rollback_etc = EpochTransitionCertificate {
+        payload: rb0.payload.clone(),
+        committee_size: 4,
+        quorum_threshold: 3,
+        votes: vec![rb0, rb1, rb2],
+    };
+    rollback_etc.payload.to_epoch = 0;
+    assert!(matches!(
+        verify_epoch_transition_certificate(&rollback_etc, &keys_e1, &keys_e0),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 2 })
+    ));
+
+    // 4. Epoch rollback (1 -> 0) in QC ancestry chain -> MUST fail.
+    let mut epochs = BTreeMap::new();
+    epochs.insert(0u64, keys_e0);
+    epochs.insert(1u64, keys_e1);
+    let p_e1 = VotePayload {
+        epoch_id: 1,
+        object_id: "wallet:agent-A".into(),
+        state_version: 1,
+        round: 0,
+        event_id: [0xBB; 32],
+        next_state_commitment: [0x22; 32],
+        parent_qc_commitment: None,
+        dest_object_id: None,
+        dest_state_version: None,
+        dest_next_state_commitment: None,
+    };
+    let b_e1 = encode_canonical(&p_e1).unwrap();
+    let qc_e1_v1 = QuorumCertificate {
+        epoch_id: 1,
+        payload: p_e1.clone(),
+        quorum_threshold: 3,
+        committee_size: 4,
+        votes: [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let (sk, pk) = keypair_from_seed([80u8 + i as u8; 32]);
+                Vote {
+                    validator_id: nodes_e1[i].id.clone(),
+                    validator_public_key: pk,
+                    payload: p_e1.clone(),
+                    signature: sign_domain(&sk, VOTE_DOMAIN, &b_e1).to_vec(),
+                }
+            })
+            .collect(),
+    };
+    let p_e0_child = VotePayload {
+        epoch_id: 0,
+        object_id: "wallet:agent-A".into(),
+        state_version: 2,
+        round: 1,
+        event_id: [0xCC; 32],
+        next_state_commitment: [0x33; 32],
+        parent_qc_commitment: Some(qc_e1_v1.commitment().unwrap()),
+        dest_object_id: None,
+        dest_state_version: None,
+        dest_next_state_commitment: None,
+    };
+    let b_e0_child = encode_canonical(&p_e0_child).unwrap();
+    let qc_e0_v2 = QuorumCertificate {
+        epoch_id: 0,
+        payload: p_e0_child.clone(),
+        quorum_threshold: 3,
+        committee_size: 4,
+        votes: [0usize, 1, 2]
+            .iter()
+            .map(|&i| {
+                let (sk, pk) = keypair_from_seed([11u8 + i as u8; 32]);
+                Vote {
+                    validator_id: nodes_e0[i].id.clone(),
+                    validator_public_key: pk,
+                    payload: p_e0_child.clone(),
+                    signature: sign_domain(&sk, VOTE_DOMAIN, &b_e0_child).to_vec(),
+                }
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        verify_qc_chain_with_epochs(&[(qc_e1_v1, 1), (qc_e0_v2, 0)], &epochs, "wallet:agent-A"),
+        Err(CertificateError::EpochMismatch { declared: 0, expected: 2 })
+    ));
+}
