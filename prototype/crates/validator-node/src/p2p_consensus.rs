@@ -15,8 +15,8 @@
 use canonical_encoding::encode_canonical;
 use certificates::{
     leader_for_round, trusted_quorum, verify_certificate_for_scope, verify_proposal,
-    LockedVoteRef, QuorumCertificate, ReceiptStatus, SignedProposal, ValidatorNode, Vote,
-    VOTE_DOMAIN,
+    verify_timeout_certificate_for_epoch, LockedVoteRef, QuorumCertificate, ReceiptStatus,
+    SignedProposal, TimeoutCertificate, TimeoutVote, ValidatorNode, Vote, VOTE_DOMAIN,
 };
 use crypto::{verify_domain, Digest, PublicKeyBytes, SignatureBytes};
 use event_model::SignedEvent;
@@ -44,6 +44,12 @@ pub enum P2pConsensusMessage {
         event: SignedEvent,
         qc: QuorumCertificate,
         human_approval_sig: Option<Vec<u8>>,
+    },
+    Timeout {
+        timeout_vote: TimeoutVote,
+    },
+    ViewChange {
+        tc: TimeoutCertificate,
     },
 }
 
@@ -83,6 +89,7 @@ pub struct P2pConsensusEngine {
     pub highest_qc: Option<QuorumCertificate>,
     pub last_lock: Option<LockedVoteRef>,
     vote_pool: BTreeMap<VotePoolKey, BTreeMap<String, Vote>>,
+    timeout_pool: BTreeMap<(u64, u64), BTreeMap<String, TimeoutVote>>,
     events_seen: BTreeMap<Digest, (SignedEvent, Option<Vec<u8>>)>,
 }
 
@@ -124,6 +131,7 @@ impl P2pConsensusEngine {
             highest_qc,
             last_lock,
             vote_pool: BTreeMap::new(),
+            timeout_pool: BTreeMap::new(),
             events_seen: BTreeMap::new(),
         }
     }
@@ -416,5 +424,81 @@ impl P2pConsensusEngine {
         self.current_round = next_round;
         self.highest_qc = Some(qc);
         Ok(true)
+    }
+
+    /// Emit a signed `TimeoutVote` reporting BOTH `highest_qc` and `last_lock`,
+    /// atomically persisting `current_round := timed_out_round + 1` in SQLite
+    /// BEFORE returning the vote (prevents voting again in the timed-out round).
+    pub fn send_timeout_local(&mut self) -> Result<Vec<P2pConsensusMessage>, String> {
+        let timed_out_round = self.current_round;
+        let next_round = timed_out_round.saturating_add(1);
+        let tv = self
+            .node
+            .sign_timeout_vote_with_lock(
+                self.epoch_id,
+                timed_out_round,
+                self.highest_qc.as_ref(),
+                self.last_lock.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.store
+            .save_consensus_meta("current_round", &next_round)
+            .map_err(|e| format!("failed to persist timeout round advance: {e}"))?;
+        self.current_round = next_round;
+
+        let mut outbound = vec![P2pConsensusMessage::Timeout {
+            timeout_vote: tv.clone(),
+        }];
+        outbound.extend(self.on_timeout(tv)?);
+        Ok(outbound)
+    }
+
+    /// Collect a `TimeoutVote`, independently form a `TimeoutCertificate` at quorum `q = 2f + 1`,
+    /// verify it fail-closed (rejects conflicting QCs or conflicting locks), and advance round.
+    pub fn on_timeout(&mut self, tv: TimeoutVote) -> Result<Vec<P2pConsensusMessage>, String> {
+        if tv.payload.epoch_id != self.epoch_id {
+            return Err("timeout vote epoch mismatch".into());
+        }
+        if !self.committee_keys.contains_key(&tv.validator_id) {
+            return Err(format!("unknown timeout voter {}", tv.validator_id));
+        }
+        let key = (tv.payload.epoch_id, tv.payload.next_round);
+        let pool = self.timeout_pool.entry(key).or_default();
+        pool.entry(tv.validator_id.clone()).or_insert(tv);
+
+        let needed = trusted_quorum(self.committee_keys.len()).map_err(|e| e.to_string())?;
+        if pool.len() < needed {
+            return Ok(vec![]);
+        }
+        let votes: Vec<TimeoutVote> = pool.values().take(needed).cloned().collect();
+        let tc = TimeoutCertificate {
+            epoch_id: self.epoch_id,
+            payload: votes[0].payload.clone(),
+            committee_size: self.committee_keys.len(),
+            quorum_threshold: needed,
+            votes,
+        };
+        verify_timeout_certificate_for_epoch(&tc, &self.committee_keys, self.epoch_id)
+            .map_err(|e| format!("formed TC rejected (fail-closed): {e}"))?;
+        let advanced = self.on_view_change(&tc)?;
+        if advanced {
+            Ok(vec![P2pConsensusMessage::ViewChange { tc }])
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    /// Verify a `TimeoutCertificate` and advance `current_round` monotonically (never regresses).
+    pub fn on_view_change(&mut self, tc: &TimeoutCertificate) -> Result<bool, String> {
+        verify_timeout_certificate_for_epoch(tc, &self.committee_keys, self.epoch_id)
+            .map_err(|e| format!("invalid TC on view-change: {e}"))?;
+        if tc.payload.next_round > self.current_round {
+            self.store
+                .save_consensus_meta("current_round", &tc.payload.next_round)
+                .map_err(|e| format!("failed to persist view-change round: {e}"))?;
+            self.current_round = tc.payload.next_round;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

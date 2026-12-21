@@ -143,6 +143,8 @@ fn msg_kind(msg: &P2pConsensusMessage) -> NetworkMessageKind {
         P2pConsensusMessage::Proposal { .. } => NetworkMessageKind::Proposal,
         P2pConsensusMessage::Vote { .. } => NetworkMessageKind::Vote,
         P2pConsensusMessage::Commit { .. } => NetworkMessageKind::QuorumCertificate,
+        P2pConsensusMessage::Timeout { .. } => NetworkMessageKind::Timeout,
+        P2pConsensusMessage::ViewChange { .. } => NetworkMessageKind::TimeoutCertificate,
     }
 }
 
@@ -240,6 +242,8 @@ async fn run_quic_gossip_round(
                 P2pConsensusMessage::Commit { event, qc, human_approval_sig } => {
                     engines[to_i].on_commit(event, qc, human_approval_sig).map(|_| vec![])
                 }
+                P2pConsensusMessage::Timeout { timeout_vote } => engines[to_i].on_timeout(timeout_vote),
+                P2pConsensusMessage::ViewChange { tc } => engines[to_i].on_view_change(&tc).map(|_| vec![]),
             };
             if let Ok(new_outbound) = res {
                 let mut q = queue.lock().unwrap();
