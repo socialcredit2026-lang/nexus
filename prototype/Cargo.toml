@@ -7,6 +7,7 @@ members = [
     "crates/policy-engine",
     "crates/object-state",
     "crates/certificates",
+    "crates/admission",
     "crates/storage",
     "crates/agent-api",
     "crates/validator-node",
@@ -36,6 +37,7 @@ event-model = { path = "crates/event-model" }
 policy-engine = { path = "crates/policy-engine" }
 object-state = { path = "crates/object-state" }
 certificates = { path = "crates/certificates" }
+admission = { path = "crates/admission" }
 storage = { path = "crates/storage" }
 
 [package]

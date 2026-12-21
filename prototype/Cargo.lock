@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "admission"
+version = "0.1.0"
+dependencies = [
+ "canonical-encoding",
+ "certificates",
+ "crypto",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "agent-api"
 version = "0.1.0"
 dependencies = [

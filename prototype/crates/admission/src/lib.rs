@@ -1,0 +1,29 @@
+//! Standalone, mechanism-neutral Decentralized Committee Admission & Election crate (`NEXUS v0.7`).
+//!
+//! Strictly separated from `validator-node` and `EpochTransitionCertificate` in Phase A:
+//! - [`candidate`]: Signed `CandidateRegistration` declarations
+//! - [`committee`]: `CommitteeConfig` and canonical committee hashing
+//! - [`verifier`]: Abstract `AdmissionVerifier` trait + Phase A `GovernanceQuorumVerifier`
+//! - [`evidence`]: Self-contained `EquivocationEvidence` fraud proofs
+//! - [`election`]: Commit–reveal seed derivation + deterministic `elect_committee`
+//! - [`proof`]: Reconstructable `ElectionProof` and independent verification
+
+pub mod candidate;
+pub mod committee;
+pub mod election;
+pub mod evidence;
+pub mod proof;
+pub mod verifier;
+
+pub use candidate::{CandidatePayload, CandidateRegistration};
+pub use committee::{CommitteeConfig, CommitteeMember};
+pub use election::{
+    derive_epoch_seed, elect_committee, eligible_set_root, ElectionResult, SeedCommit,
+    SeedCommitPayload, SeedOutcome, SeedReveal, SeedRevealPayload,
+};
+pub use evidence::{EquivocationEvidence, EquivocationKind};
+pub use proof::{verify_election_proof, ElectionProof};
+pub use verifier::{
+    AdmissionError, AdmissionVerifier, GovernanceApproval, GovernanceApprovalPayload,
+    GovernanceQuorumVerifier,
+};
