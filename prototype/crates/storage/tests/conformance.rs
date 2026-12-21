@@ -338,3 +338,106 @@ fn scenario_8_epoch_transition_persists_and_rejects_rollback_and_jump() {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
 }
+
+#[test]
+fn scenario_9_atomic_epoch_activation_idempotent_and_rollback_safe() {
+    use storage::EpochTransitionApplyResult;
+
+    let path = std::env::temp_dir().join(format!("nexus_atomic_epoch_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+
+    let (_, keys_e0) = committee(11);
+    let (_, keys_e1) = committee(71);
+    let (_, keys_e2) = committee(81);
+    let qc = sign_qc(11, &[0, 1, 2], 0, "wallet:agent-A", 1, 0, [0xAA; 32], [0x11; 32], None);
+
+    let etc_0_1 = serde_json::json!({"from_epoch": 0, "to_epoch": 1});
+    let etc_0_1_json = serde_json::to_string(&etc_0_1).unwrap();
+    let etc_alt_json = serde_json::json!({"from_epoch": 0, "to_epoch": 1, "alt": true}).to_string();
+
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.save_consensus_meta("current_round", &4u64).unwrap();
+        store.save_consensus_meta("highest_qc", &qc).unwrap();
+
+        // First activation writes ALL epoch + committee metadata atomically.
+        let r1 = store
+            .apply_epoch_transition_atomic(
+                0,
+                1,
+                &keys_e0,
+                &keys_e1,
+                "hash-e1",
+                &etc_0_1,
+                &etc_0_1_json,
+            )
+            .unwrap();
+        assert_eq!(r1, EpochTransitionApplyResult::Applied);
+
+        // Idempotent replay of the exact same ETC returns AlreadyApplied with zero duplication.
+        let r2 = store
+            .apply_epoch_transition_atomic(
+                0,
+                1,
+                &keys_e0,
+                &keys_e1,
+                "hash-e1",
+                &etc_0_1,
+                &etc_0_1_json,
+            )
+            .unwrap();
+        assert_eq!(r2, EpochTransitionApplyResult::AlreadyApplied);
+
+        // Conflicting replay for the same epoch MUST fail closed.
+        let conflict = store.apply_epoch_transition_atomic(
+            0,
+            1,
+            &keys_e0,
+            &keys_e2,
+            "hash-e2",
+            &serde_json::json!({"from_epoch": 0, "to_epoch": 1, "alt": true}),
+            &etc_alt_json,
+        );
+        assert!(matches!(
+            conflict,
+            Err(storage::StorageError::InvalidEpochTransition {
+                current: 1,
+                requested_from: 0,
+                requested_to: 1
+            })
+        ));
+    }
+
+    // Reopen from disk: confirm ALL fields transitioned atomically and highest_qc was cleared.
+    {
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(reopened.load_epoch_id().unwrap(), 1);
+        assert_eq!(
+            reopened.load_consensus_meta::<u64>("current_round").unwrap(),
+            Some(0)
+        );
+        assert!(reopened
+            .load_consensus_meta::<QuorumCertificate>("highest_qc")
+            .unwrap()
+            .is_none());
+        let active: BTreeMap<String, crypto::PublicKeyBytes> = reopened
+            .load_consensus_meta("active_committee_keys")
+            .unwrap()
+            .unwrap();
+        let prev: BTreeMap<String, crypto::PublicKeyBytes> = reopened
+            .load_consensus_meta("prev_committee_keys")
+            .unwrap()
+            .unwrap();
+        let history: Vec<serde_json::Value> = reopened
+            .load_consensus_meta("epoch_history")
+            .unwrap()
+            .unwrap();
+        assert_eq!(active, keys_e1);
+        assert_eq!(prev, keys_e0);
+        assert_eq!(history.len(), 1);
+    }
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}

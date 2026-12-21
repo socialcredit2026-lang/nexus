@@ -37,6 +37,15 @@ pub enum StorageError {
     },
 }
 
+/// Outcome of [`SqliteStore::apply_epoch_transition_atomic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpochTransitionApplyResult {
+    /// Transition committed atomically and advanced `epoch_id`.
+    Applied,
+    /// Identical certificate was already applied at `to_epoch`; state left untouched.
+    AlreadyApplied,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventRecord {
     pub event_id: String,
@@ -604,6 +613,125 @@ impl SqliteStore {
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically apply an already-verified `EpochTransitionCertificate` and rotate
+    /// committee metadata inside a SINGLE SQLite `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Guarantees all-or-nothing persistence across:
+    /// `epoch_id`, `active_committee_keys`, `prev_committee_keys`, `epoch_history`,
+    /// `committee_hash`, `last_etc_json`, `current_round` (reset to 0), and `highest_qc` (cleared).
+    ///
+    /// Idempotent: replaying the exact same `etc_json` at the current `to_epoch`
+    /// returns `Ok(EpochTransitionApplyResult::AlreadyApplied)` with zero state change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_epoch_transition_atomic<K: Serialize + for<'de> Deserialize<'de>, E: Serialize + for<'de> Deserialize<'de>>(
+        &mut self,
+        expected_from_epoch: u64,
+        to_epoch: u64,
+        current_committee_keys: &K,
+        new_committee_keys: &K,
+        to_committee_hash_hex: &str,
+        etc: &E,
+        etc_json: &str,
+    ) -> Result<EpochTransitionApplyResult, StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let current_json: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM consensus_meta WHERE key = 'epoch_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current: u64 = match current_json {
+            Some(s) => serde_json::from_str(&s)?,
+            None => 0,
+        };
+
+        // Idempotency check: exact same ETC already committed for current epoch.
+        if current == to_epoch {
+            let last_etc_meta: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM consensus_meta WHERE key = 'last_etc_json'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(meta_json) = last_etc_meta {
+                let stored_etc: String = serde_json::from_str(&meta_json)?;
+                if stored_etc == etc_json {
+                    tx.commit()?;
+                    return Ok(EpochTransitionApplyResult::AlreadyApplied);
+                }
+            }
+        }
+
+        if current != expected_from_epoch || to_epoch != current.saturating_add(1) {
+            return Err(StorageError::InvalidEpochTransition {
+                current,
+                requested_from: expected_from_epoch,
+                requested_to: to_epoch,
+            });
+        }
+
+        // Load existing history inside the SAME transaction so concurrent calls cannot lose entries.
+        let history_meta: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM consensus_meta WHERE key = 'epoch_history'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut history: Vec<serde_json::Value> = match history_meta {
+            Some(s) => serde_json::from_str(&s)?,
+            None => Vec::new(),
+        };
+        history.push(serde_json::to_value(etc)?);
+
+        // Preserve previous committee keys directly from SQLite if present, otherwise use caller's verified current keys.
+        let prev_keys_json: String = match tx
+            .query_row(
+                "SELECT value_json FROM consensus_meta WHERE key = 'active_committee_keys'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(existing_active) => existing_active,
+            None => serde_json::to_string(current_committee_keys)?,
+        };
+
+        let new_keys_json = serde_json::to_string(new_committee_keys)?;
+        let history_json = serde_json::to_string(&history)?;
+        let epoch_json = serde_json::to_string(&to_epoch)?;
+        let round_json = serde_json::to_string(&0u64)?;
+        let hash_json = serde_json::to_string(&to_committee_hash_hex)?;
+        let etc_meta_json = serde_json::to_string(&etc_json)?;
+
+        for (k, v) in [
+            ("epoch_id", epoch_json),
+            ("active_committee_keys", new_keys_json),
+            ("prev_committee_keys", prev_keys_json),
+            ("epoch_history", history_json),
+            ("committee_hash", hash_json),
+            ("last_etc_json", etc_meta_json),
+            ("current_round", round_json),
+        ] {
+            tx.execute(
+                "INSERT INTO consensus_meta (key, value_json) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![k, v],
+            )?;
+        }
+
+        // Clear previous epoch's highest_qc so stale QCs cannot leak into the new epoch.
+        tx.execute("DELETE FROM consensus_meta WHERE key = 'highest_qc'", [])?;
+
+        tx.commit()?;
+        Ok(EpochTransitionApplyResult::Applied)
     }
 
     pub fn reset_all(&self) -> Result<(), StorageError> {

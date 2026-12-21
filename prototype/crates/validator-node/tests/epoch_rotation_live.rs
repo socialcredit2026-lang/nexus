@@ -276,7 +276,34 @@ async fn live_4_process_runtime_epoch_rotation() {
         "to_committee_keys": e1_keys
     })
     .to_string();
-    for n in &nodes[..3] {
+
+    // Local concurrency check: send two simultaneous /epoch/transition requests to V1.
+    let (res_a, res_b) = tokio::join!(
+        http_req(&nodes[0].addr, "POST", "/epoch/transition", Some(&trans_body), false),
+        http_req(&nodes[0].addr, "POST", "/epoch/transition", Some(&trans_body), false),
+    );
+    let (s_a, b_a) = res_a.unwrap();
+    let (s_b, b_b) = res_b.unwrap();
+    assert_eq!(s_a, 200, "concurrent V1 req A failed: {b_a}");
+    assert_eq!(s_b, 200, "concurrent V1 req B failed: {b_b}");
+    let statuses = [
+        serde_json::from_str::<serde_json::Value>(&b_a).unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        serde_json::from_str::<serde_json::Value>(&b_b).unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    assert!(
+        statuses.contains(&"transitioned".to_string())
+            && statuses.contains(&"already_applied".to_string()),
+        "expected one transitioned and one already_applied, got {statuses:?}"
+    );
+
+    // Apply on V2 and V3 as well.
+    for n in &nodes[1..3] {
         let (status, resp) =
             http_req(&n.addr, "POST", "/epoch/transition", Some(&trans_body), false)
                 .await
@@ -287,6 +314,17 @@ async fn live_4_process_runtime_epoch_rotation() {
         assert_eq!(v["committee_hash"], expected_e1_hash);
         assert_eq!(v["current_round"], 0);
     }
+
+    // Explicit idempotency replay check on V2 -> `already_applied`, history length stays 1.
+    let (idem_status, idem_resp) =
+        http_req(&nodes[1].addr, "POST", "/epoch/transition", Some(&trans_body), false)
+            .await
+            .unwrap();
+    assert_eq!(idem_status, 200, "idempotent replay failed: {idem_resp}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&idem_resp).unwrap()["status"],
+        "already_applied"
+    );
 
     // Scenario 3: Delayed epoch-0 QC inspected on epoch-1 node -> `historical_only`.
     let inspect_qc_body = serde_json::json!({
@@ -332,19 +370,71 @@ async fn live_4_process_runtime_epoch_rotation() {
         http_req(&nodes[3].addr, "POST", "/epoch/transition", Some(&catchup_body), false)
             .await
             .unwrap();
-    assert_eq!(status, 200, "V4 catch-up failed: {resp}");
+    assert_eq!(status, 200, "V4 catch-up 0->1 failed: {resp}");
 
-    // Scenario 6: Kill V1 and restart with matching NEXUS_EPOCH=1 -> recovers epoch 1 & new committee_hash.
+    // Multi-epoch catch-up: rotate V1 -> epoch 2 using epoch-1 committee keys (71..74),
+    // then replay ETC(1->2) onto V4 so V4 catches up across consecutive epochs 0->1->2.
+    let (e1_nodes_real, _) = committee_with_seeds([71, 72, 73, 74]);
+    let (_e2_nodes, e2_keys) = committee_with_seeds([81, 82, 83, 84]);
+    let hash_e1 = committee_hash(&e1_keys).unwrap();
+    let hash_e2 = committee_hash(&e2_keys).unwrap();
+    let expected_e2_hash = hex::encode(hash_e2);
+    let e2_votes = vec![
+        e1_nodes_real[0].sign_epoch_transition(1, hash_e1, hash_e2).unwrap(),
+        e1_nodes_real[1].sign_epoch_transition(1, hash_e1, hash_e2).unwrap(),
+        e1_nodes_real[2].sign_epoch_transition(1, hash_e1, hash_e2).unwrap(),
+    ];
+    let etc_1_2 = EpochTransitionCertificate {
+        payload: e2_votes[0].payload.clone(),
+        committee_size: 4,
+        quorum_threshold: 3,
+        votes: e2_votes,
+    };
+    let trans_1_2_body = serde_json::json!({
+        "etc": etc_1_2,
+        "to_committee_keys": e2_keys
+    })
+    .to_string();
+    let (s_v1_e2, r_v1_e2) =
+        http_req(&nodes[0].addr, "POST", "/epoch/transition", Some(&trans_1_2_body), false)
+            .await
+            .unwrap();
+    assert_eq!(s_v1_e2, 200, "V1 transition 1->2 failed: {r_v1_e2}");
+
+    // V4 pulls full history (length 2) from V1 and applies ETC(1->2).
+    let (h2_status, h2_body) = http_req(&nodes[0].addr, "GET", "/epoch/history", None, false)
+        .await
+        .unwrap();
+    assert_eq!(h2_status, 200);
+    let h2_json: serde_json::Value = serde_json::from_str(&h2_body).unwrap();
+    assert_eq!(h2_json["history"].as_array().unwrap().len(), 2);
+    let fetched_etc_1_2: EpochTransitionCertificate =
+        serde_json::from_value(h2_json["history"][1].clone()).unwrap();
+    let catchup_1_2_body = serde_json::json!({
+        "etc": fetched_etc_1_2,
+        "to_committee_keys": e2_keys
+    })
+    .to_string();
+    let (s_v4_e2, r_v4_e2) =
+        http_req(&nodes[3].addr, "POST", "/epoch/transition", Some(&catchup_1_2_body), false)
+            .await
+            .unwrap();
+    assert_eq!(s_v4_e2, 200, "V4 catch-up 1->2 failed: {r_v4_e2}");
+    let v4_e2_json: serde_json::Value = serde_json::from_str(&r_v4_e2).unwrap();
+    assert_eq!(v4_e2_json["epoch_id"], 2);
+    assert_eq!(v4_e2_json["committee_hash"], expected_e2_hash);
+
+    // Scenario 6: Kill V1 and restart with matching NEXUS_EPOCH=2 -> recovers epoch 2 & rotated committee_hash.
     nodes[0].kill();
-    nodes[0].spawn(1);
+    nodes[0].spawn(2);
     wait_ready(&nodes[0].addr).await;
     let (hs, hb) = http_req(&nodes[0].addr, "GET", "/health", None, false)
         .await
         .unwrap();
     assert_eq!(hs, 200);
     let hv: serde_json::Value = serde_json::from_str(&hb).unwrap();
-    assert_eq!(hv["epoch_id"], 1);
-    assert_eq!(hv["committee_hash"], expected_e1_hash);
+    assert_eq!(hv["epoch_id"], 2);
+    assert_eq!(hv["committee_hash"], expected_e2_hash);
     assert_eq!(hv["current_round"], 0);
 
     // Scenario 8: Restart V1 manually with inconsistent NEXUS_EPOCH=0 against epoch-1 SQLite -> MUST fail fast.

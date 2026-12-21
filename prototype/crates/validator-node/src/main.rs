@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use storage::{SqliteStore, StorageError};
+use storage::{EpochTransitionApplyResult, SqliteStore, StorageError};
 
 pub const APPROVAL_DOMAIN: &str = "NEXUS:APPROVAL:v1";
 
@@ -1034,10 +1034,24 @@ async fn epoch_vote_handler(
     };
 
     let current_epoch = rt.epoch_id;
-    rt.signed_epoch_votes.insert(current_epoch, to_hash);
-    let _ = rt
+    let mut updated_votes = rt.signed_epoch_votes.clone();
+    updated_votes.insert(current_epoch, to_hash);
+    if let Err(err) = rt
         .store
-        .save_consensus_meta("signed_epoch_votes", &rt.signed_epoch_votes);
+        .save_consensus_meta("signed_epoch_votes", &updated_votes)
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(EpochVoteResponse {
+                validator_id: id,
+                from_epoch: current_epoch,
+                vote: None,
+                status: "unavailable",
+                reason: Some(format!("failed to persist epoch vote lock: {err}")),
+            }),
+        );
+    }
+    rt.signed_epoch_votes = updated_votes;
 
     (
         StatusCode::OK,
@@ -1073,37 +1087,7 @@ async fn epoch_transition_handler(
         );
     }
 
-    // 1. Require exact match on current active epoch (rejects stale/rollback/jump).
-    if req.etc.payload.from_epoch != rt.epoch_id {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "validator_id": id,
-                "status": "rejected",
-                "current_epoch": rt.epoch_id,
-                "reason": format!(
-                    "epoch mismatch: ETC from_epoch={} != node current_epoch={}",
-                    req.etc.payload.from_epoch, rt.epoch_id
-                )
-            })),
-        );
-    }
-
-    // 2. Cryptographically verify quorum, signatures, committee hashes, and consecutive step.
-    if let Err(err) =
-        verify_epoch_transition_certificate(&req.etc, &rt.committee_keys, &req.to_committee_keys)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "validator_id": id,
-                "status": "rejected",
-                "reason": format!("invalid EpochTransitionCertificate: {err}")
-            })),
-        );
-    }
-
-    let from_epoch = rt.epoch_id;
+    let from_epoch = req.etc.payload.from_epoch;
     let to_epoch = req.etc.payload.to_epoch;
     let to_hash_hex = hex::encode(req.etc.payload.to_committee_hash);
     let etc_json = match serde_json::to_string(&req.etc) {
@@ -1120,53 +1104,109 @@ async fn epoch_transition_handler(
         }
     };
 
-    // 3. Persist atomically BEFORE switching in-memory state (fail-closed).
-    if let Err(err) =
-        rt.store
-            .apply_epoch_transition(from_epoch, to_epoch, &to_hash_hex, &etc_json)
-    {
+    // 1. Idempotency check: if the exact same ETC is replayed right after activation,
+    //    return 200 OK `already_applied` without touching state or advancing further.
+    if to_epoch == rt.epoch_id {
+        if let Some(last) = rt.epoch_history.last() {
+            if *last == req.etc {
+                let current_hash = committee_hash(&rt.committee_keys)
+                    .map(hex::encode)
+                    .unwrap_or_default();
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "validator_id": id,
+                        "status": "already_applied",
+                        "epoch_id": rt.epoch_id,
+                        "committee_hash": current_hash,
+                        "current_round": rt.current_round,
+                        "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+                    })),
+                );
+            }
+        }
+    }
+
+    // 2. Require exact match on current active epoch (rejects stale/rollback/jump).
+    if from_epoch != rt.epoch_id {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "validator_id": id,
                 "status": "rejected",
-                "reason": format!("atomic epoch persistence failed: {err}")
+                "current_epoch": rt.epoch_id,
+                "reason": format!(
+                    "epoch mismatch: ETC from_epoch={} != node current_epoch={}",
+                    from_epoch, rt.epoch_id
+                )
             })),
         );
     }
 
-    let new_prev_keys = rt.committee_keys.clone();
-    let new_ids: Vec<String> = req.to_committee_keys.keys().cloned().collect();
-    let mut new_history = rt.epoch_history.clone();
-    new_history.push(req.etc);
-
-    if let Err(err) = rt
-        .store
-        .save_consensus_meta("prev_committee_keys", &new_prev_keys)
-        .and_then(|_| {
-            rt.store
-                .save_consensus_meta("active_committee_keys", &req.to_committee_keys)
-        })
-        .and_then(|_| rt.store.save_consensus_meta("epoch_history", &new_history))
+    // 3. Cryptographically verify quorum, signatures, committee hashes, and consecutive step.
+    if let Err(err) =
+        verify_epoch_transition_certificate(&req.etc, &rt.committee_keys, &req.to_committee_keys)
     {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "validator_id": id,
-                "status": "unavailable",
-                "reason": format!("failed to persist rotated committee metadata: {err}")
+                "status": "rejected",
+                "reason": format!("invalid EpochTransitionCertificate: {err}")
             })),
         );
     }
 
-    // 4. Activate new epoch in memory only after durable commit succeeded.
-    rt.prev_committee_keys = Some(new_prev_keys);
+    // 4. Single indivisible SQLite BEGIN IMMEDIATE transaction for ALL epoch & committee state.
+    let current_keys_snapshot = rt.committee_keys.clone();
+    let apply_res = rt.store.apply_epoch_transition_atomic(
+        from_epoch,
+        to_epoch,
+        &current_keys_snapshot,
+        &req.to_committee_keys,
+        &to_hash_hex,
+        &req.etc,
+        &etc_json,
+    );
+    match apply_res {
+        Ok(EpochTransitionApplyResult::AlreadyApplied) => {
+            let current_hash = committee_hash(&rt.committee_keys)
+                .map(hex::encode)
+                .unwrap_or_default();
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "validator_id": id,
+                    "status": "already_applied",
+                    "epoch_id": rt.epoch_id,
+                    "committee_hash": current_hash,
+                    "current_round": rt.current_round,
+                    "leader": leader_for_round(rt.current_round, &rt.committee_ids),
+                })),
+            );
+        }
+        Ok(EpochTransitionApplyResult::Applied) => {}
+        Err(err) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "validator_id": id,
+                    "status": "rejected",
+                    "reason": format!("atomic epoch persistence failed (rolled back): {err}")
+                })),
+            );
+        }
+    }
+
+    // 5. Activate new epoch in memory ONLY after the single atomic SQLite commit succeeded.
+    let new_ids: Vec<String> = req.to_committee_keys.keys().cloned().collect();
+    rt.prev_committee_keys = Some(current_keys_snapshot);
     rt.committee_keys = req.to_committee_keys;
     rt.committee_ids = new_ids;
     rt.epoch_id = to_epoch;
     rt.current_round = 0;
     rt.highest_qc = None;
-    rt.epoch_history = new_history;
+    rt.epoch_history.push(req.etc);
 
     (
         StatusCode::OK,
