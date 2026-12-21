@@ -647,6 +647,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "networking"
+version = "0.1.0"
+dependencies = [
+ "canonical-encoding",
+ "crypto",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "nexus-core-demo"
 version = "0.1.0"
 dependencies = [

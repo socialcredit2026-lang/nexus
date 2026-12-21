@@ -8,6 +8,7 @@ members = [
     "crates/object-state",
     "crates/certificates",
     "crates/admission",
+    "crates/networking",
     "crates/storage",
     "crates/agent-api",
     "crates/validator-node",
@@ -38,6 +39,7 @@ policy-engine = { path = "crates/policy-engine" }
 object-state = { path = "crates/object-state" }
 certificates = { path = "crates/certificates" }
 admission = { path = "crates/admission" }
+networking = { path = "crates/networking" }
 storage = { path = "crates/storage" }
 
 [package]
