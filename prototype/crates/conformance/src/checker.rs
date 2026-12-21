@@ -635,7 +635,22 @@ impl TlaEpochModel {
             return Err(mis(format!("epoch got {} != model {exp_e}", snap.epoch)));
         }
         if snap.round != exp_r {
-            return Err(mis(format!("round got {} != model {exp_r}", snap.round)));
+            // Explicit abstraction difference (documented, NOT patched in TLA+):
+            // Rust `P2pConsensusEngine::on_commit` sets `current_round := max(current_round, qc.round + 1)`,
+            // whereas `NexusConsensus_Epoch.tla` `Commit(v, qc)` leaves `round` unchanged.
+            if snap.round == exp_r + 1
+                && self.highest_qc[validator]
+                    .as_ref()
+                    .map(|q| q.epoch == exp_e && q.r == exp_r)
+                    .unwrap_or(false)
+            {
+                self.abstraction_notes.insert(
+                    "rust_advances_round_on_commit (current_round := qc.round + 1; NexusConsensus_Epoch.tla leaves round unchanged on Commit)"
+                        .into(),
+                );
+            } else {
+                return Err(mis(format!("round got {} != model {exp_r}", snap.round)));
+            }
         }
         if snap.committee_hash != exp_h {
             return Err(mis(format!(
