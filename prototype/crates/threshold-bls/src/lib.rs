@@ -11,8 +11,14 @@
 //!   - **Cross-epoch & cross-committee binding** via canonical `BlsBeaconMessage`
 
 pub mod election_bridge;
+pub mod erasure_barrier;
 pub mod resharing;
 pub use bls12_381;
+pub use erasure_barrier::{
+    ErasureAssuranceLevel, ErasureBarrierState, RotationBarrierPhase, ShareErasureAttestation,
+    ShareErasureAttestationPayload, ShareErasureCertificate, ERASURE_POLICY_VERSION_V1,
+    SHARE_ERASURE_ATTESTATION_DOMAIN,
+};
 pub use election_bridge::{
     build_bls_election_proof, derive_election_seed_from_bls, verify_bls_election_proof,
     verify_bls_election_proof_with_root, BlsElectionProof, BEACON_ELECTION_SEED_DOMAIN,
