@@ -186,3 +186,42 @@ async fn quic_rejects_unauthorized_and_revoked_certs_and_cross_epoch() {
     let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
 }
+
+#[test]
+fn tls_provider_identity_policy_and_negative_suite_rejection() {
+    use networking::{
+        nexus_crypto_provider, nexus_tls_policy_snapshot, validate_tls_provider_policy,
+        NEXUS_ALLOWED_TLS13_CIPHER_SUITES,
+    };
+
+    // 1. Provider identity: repeated calls return equivalent provider policy for client & server.
+    let p_server = nexus_crypto_provider();
+    let p_client = nexus_crypto_provider();
+    let s_suites: Vec<_> = p_server.cipher_suites.iter().map(|s| s.suite()).collect();
+    let c_suites: Vec<_> = p_client.cipher_suites.iter().map(|s| s.suite()).collect();
+    assert_eq!(s_suites, c_suites, "client and server must share the exact same provider policy");
+
+    // 2. Cipher suites: strictly limited to explicit NEXUS TLS 1.3 policy.
+    validate_tls_provider_policy(&p_server).unwrap();
+    let (snap_suites, _) = nexus_tls_policy_snapshot();
+    assert!(!snap_suites.is_empty());
+    for cs in &snap_suites {
+        assert!(
+            NEXUS_ALLOWED_TLS13_CIPHER_SUITES.contains(cs),
+            "unexpected cipher suite {cs:?}"
+        );
+    }
+
+    // 3. Negative test: verify TLS 1.2 is absent (feature `tls12` is disabled at compile time)
+    //    AND verify a provider containing a non-policy suite fails policy validation.
+    let allowed_subset = &[rustls::CipherSuite::TLS13_AES_256_GCM_SHA384];
+    assert!(
+        networking::validate_tls_provider_policy_against(&p_server, allowed_subset).is_err(),
+        "provider containing cipher suites outside the allowed policy must fail validation"
+    );
+
+    // 4. Negative test: empty provider -> MUST be rejected!
+    let mut empty_provider = (*p_server).clone();
+    empty_provider.cipher_suites.clear();
+    assert!(validate_tls_provider_policy(&empty_provider).is_err());
+}

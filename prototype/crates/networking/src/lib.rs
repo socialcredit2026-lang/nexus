@@ -62,9 +62,10 @@ pub use peer_store::{PeerStore, PeerStoreSnapshot, PEER_STORE_DOMAIN};
 pub use propagation::PropagationPolicy;
 pub use quic_transport::{
     bind_quic_endpoint, build_quic_client_config, build_quic_server_config, cert_der_hash,
-    quic_client_handshake, quic_recv_envelope, quic_send_envelope, quic_server_handshake,
-    remote_cert_hash, AllowedCertSet, QuicPeerCert, TlsCertBinding, NEXUS_QUIC_ALPN,
-    TLS_CERT_BINDING_DOMAIN, TLS_CERT_HASH_DOMAIN,
+    nexus_crypto_provider, nexus_tls_policy_snapshot, quic_client_handshake, quic_recv_envelope,
+    quic_send_envelope, quic_server_handshake, remote_cert_hash, validate_tls_provider_policy,
+    validate_tls_provider_policy_against, AllowedCertSet, QuicPeerCert, TlsCertBinding, NEXUS_ALLOWED_TLS13_CIPHER_SUITES,
+    NEXUS_QUIC_ALPN, TLS_CERT_BINDING_DOMAIN, TLS_CERT_HASH_DOMAIN,
 };
 pub use sync::SyncBuffer;
 pub use transport::{client_handshake, recv_envelope, send_envelope, server_handshake};

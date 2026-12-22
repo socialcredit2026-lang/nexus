@@ -38,6 +38,42 @@ pub const NEXUS_QUIC_ALPN: &[u8] = b"nexus-p2p/1";
 pub const TLS_CERT_HASH_DOMAIN: &str = "NEXUS:TLS_CERT_DER:v1";
 pub const TLS_CERT_BINDING_DOMAIN: &str = "NEXUS:TLS_CERT_BINDING:v1";
 
+/// Explicit NEXUS TLS 1.3 cipher-suite policy (TLS 1.2 suites are strictly forbidden).
+pub const NEXUS_ALLOWED_TLS13_CIPHER_SUITES: &[rustls::CipherSuite] = &[
+    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+    rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+];
+
+/// Validate a `rustls::crypto::CryptoProvider` against an explicit list of allowed cipher suites.
+pub fn validate_tls_provider_policy_against(
+    provider: &rustls::crypto::CryptoProvider,
+    allowed_suites: &[rustls::CipherSuite],
+) -> Result<(), NetworkError> {
+    if provider.cipher_suites.is_empty() {
+        return Err(NetworkError::HandshakeFailed(
+            "TLS provider contains zero cipher suites".into(),
+        ));
+    }
+    for suite in &provider.cipher_suites {
+        let cs = suite.suite();
+        if !allowed_suites.contains(&cs) {
+            return Err(NetworkError::HandshakeFailed(format!(
+                "cipher suite {cs:?} is forbidden by NEXUS TLS 1.3 policy"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a `rustls::crypto::CryptoProvider` against the explicit NEXUS TLS 1.3 policy.
+/// Rejects empty providers or any suite outside [`NEXUS_ALLOWED_TLS13_CIPHER_SUITES`].
+pub fn validate_tls_provider_policy(
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<(), NetworkError> {
+    validate_tls_provider_policy_against(provider, NEXUS_ALLOWED_TLS13_CIPHER_SUITES)
+}
+
 /// Single centralized TLS 1.3 `CryptoProvider` selection point for QUIC transport.
 ///
 /// `rustls 0.23.49` deprecates `ring::default_provider()` because `ring` does not
@@ -46,13 +82,27 @@ pub const TLS_CERT_BINDING_DOMAIN: &str = "NEXUS:TLS_CERT_BINDING:v1";
 ///   1. `ring` is already pinned in `Cargo.lock` (zero new C/CMake/NASM toolchain deps).
 ///   2. Both `build_quic_server_config` and `build_quic_client_config` pass this provider
 ///      explicitly via `builder_with_provider(...)` rather than relying on global state.
-///   3. Post-quantum readiness of the full protocol (TLS key exchange, X.509 certs,
+///   3. Cipher suites are filtered strictly to [`NEXUS_ALLOWED_TLS13_CIPHER_SUITES`] and
+///      verified by [`validate_tls_provider_policy`].
+///   4. Post-quantum readiness of the full protocol (TLS key exchange, X.509 certs,
 ///      Ed25519 transport/consensus signatures, and BLS12-381 beacon) is evaluated separately
 ///      from this provider-selection warning.
-fn nexus_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub fn nexus_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .cipher_suites
+        .retain(|s| NEXUS_ALLOWED_TLS13_CIPHER_SUITES.contains(&s.suite()));
     Arc::new(provider)
+}
+
+/// Snapshot describing the active provider identity and policy-approved cipher suites
+/// for verifying client/server configuration equivalence.
+pub fn nexus_tls_policy_snapshot() -> (Vec<rustls::CipherSuite>, Vec<SignatureScheme>) {
+    let p = nexus_crypto_provider();
+    let suites = p.cipher_suites.iter().map(|s| s.suite()).collect();
+    let schemes = p.signature_verification_algorithms.supported_schemes();
+    (suites, schemes)
 }
 
 /// Optionally install the centralized provider as process default if no provider is set.
@@ -291,6 +341,7 @@ pub fn build_quic_server_config(
     allowed_clients: &AllowedCertSet,
 ) -> Result<ServerConfig, NetworkError> {
     let provider = nexus_crypto_provider();
+    validate_tls_provider_policy(&provider)?;
     let client_verifier = Arc::new(PinnedClientVerifier {
         allowed: allowed_clients.hashes.clone(),
         provider: provider.clone(),
@@ -314,6 +365,7 @@ pub fn build_quic_client_config(
     allowed_servers: &AllowedCertSet,
 ) -> Result<ClientConfig, NetworkError> {
     let provider = nexus_crypto_provider();
+    validate_tls_provider_policy(&provider)?;
     let server_verifier = Arc::new(PinnedServerVerifier {
         allowed: allowed_servers.hashes.clone(),
         provider: provider.clone(),
