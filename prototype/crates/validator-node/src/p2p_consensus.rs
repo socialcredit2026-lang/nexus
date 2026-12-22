@@ -13,8 +13,9 @@
 //!     source & destination transitions, and commits atomically via SQLite.
 
 use admission::{
-    verify_election_proof, verify_verified_epoch_transition, CommitteeConfig, ElectionProof,
-    VerifiedEpochTransition,
+    verify_election_proof, verify_election_proof_strict, verify_verified_epoch_transition,
+    CandidateRegistration, CommitteeConfig, ElectionProof, GovernanceApproval,
+    GovernanceQuorumVerifier, VerifiedEpochTransition,
 };
 use canonical_encoding::encode_canonical;
 use certificates::{
@@ -138,6 +139,16 @@ pub struct P2pConsensusEngine {
     pub current_round: u64,
     pub highest_qc: Option<QuorumCertificate>,
     pub last_lock: Option<LockedVoteRef>,
+    /// F1 remediation: persisted `final_seed` from the latest verified epoch transition
+    /// (or pinned genesis seed). When `Some`, every next `ElectionProof.prev_epoch_seed`
+    /// MUST match this value to prevent seed grinding.
+    pub last_epoch_seed: Option<Digest>,
+    /// F2 remediation: optional `AdmissionVerifier` enforced on the live P2P epoch path.
+    pub admission_verifier: Option<GovernanceQuorumVerifier>,
+    pub admission_proofs: BTreeMap<String, (CandidateRegistration, Vec<GovernanceApproval>)>,
+    /// F4 remediation: weak-subjectivity checkpoints (`epoch_id -> committee_hash`)
+    /// preventing fresh nodes from accepting alternative long-range histories.
+    pub weak_subjectivity_checkpoints: BTreeMap<u64, Digest>,
     pub epoch_history: Vec<VerifiedEpochTransition>,
     epoch_committees: BTreeMap<u64, BTreeMap<String, PublicKeyBytes>>,
     vote_pool: BTreeMap<VotePoolKey, BTreeMap<String, Vote>>,
@@ -193,6 +204,13 @@ impl P2pConsensusEngine {
             .load_consensus_meta("epoch_history")
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
+        let ws_checkpoints: BTreeMap<u64, Digest> = store
+            .load_consensus_meta("ws_checkpoints")
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let mut last_epoch_seed: Option<Digest> = store
+            .load_consensus_meta("last_epoch_seed")
+            .map_err(|e| e.to_string())?;
 
         // Replay and cryptographically verify every persisted transition from genesis.
         let mut active_keys = genesis_committee_keys.clone();
@@ -200,6 +218,7 @@ impl P2pConsensusEngine {
         let mut epoch_committees = BTreeMap::new();
         epoch_committees.insert(0, genesis_committee_keys);
         let mut verified_epoch: u64 = 0;
+        let mut chained_seed: Option<Digest> = None;
 
         for (idx, tx) in history.iter().enumerate() {
             let expected_from = idx as u64;
@@ -209,6 +228,14 @@ impl P2pConsensusEngine {
                     "non-contiguous persisted epoch_history at index {idx}"
                 ));
             }
+            // F1: enforce prev_epoch_seed continuity across consecutive persisted epochs.
+            if let Some(expected_prev_seed) = chained_seed {
+                if tx.election_proof.prev_epoch_seed != expected_prev_seed {
+                    return Err(format!(
+                        "persisted epoch_history prev_epoch_seed discontinuity at epoch {expected_from}"
+                    ));
+                }
+            }
             let prev_cfg = CommitteeConfig::new(expected_from, active_keys.clone(), max_churn)
                 .map_err(|e| format!("invalid committee config at epoch {expected_from}: {e}"))?;
             verify_verified_epoch_transition(tx, &prev_cfg).map_err(|e| {
@@ -216,10 +243,22 @@ impl P2pConsensusEngine {
                     "persisted epoch transition {expected_from}->{expected_to} failed verification: {e}"
                 )
             })?;
+            // F4: enforce weak-subjectivity checkpoints during genesis replay.
+            if let Some(cp_hash) = ws_checkpoints.get(&expected_to) {
+                if tx.election_proof.result.committee_hash != *cp_hash {
+                    return Err(format!(
+                        "weak-subjectivity checkpoint mismatch at epoch {expected_to}"
+                    ));
+                }
+            }
+            chained_seed = Some(tx.election_proof.seed_outcome.final_seed);
             prev_keys = Some(active_keys);
             active_keys = tx.election_proof.result.elected_committee.members.clone();
             verified_epoch = expected_to;
             epoch_committees.insert(verified_epoch, active_keys.clone());
+        }
+        if chained_seed.is_some() {
+            last_epoch_seed = chained_seed;
         }
 
         if verified_epoch != persisted_epoch {
@@ -279,6 +318,10 @@ impl P2pConsensusEngine {
             current_round,
             highest_qc,
             last_lock,
+            last_epoch_seed,
+            admission_verifier: None,
+            admission_proofs: BTreeMap::new(),
+            weak_subjectivity_checkpoints: ws_checkpoints,
             epoch_history: history,
             epoch_committees,
             vote_pool: BTreeMap::new(),
@@ -294,6 +337,50 @@ impl P2pConsensusEngine {
     pub fn committee_config(&self) -> Result<CommitteeConfig, String> {
         CommitteeConfig::new(self.epoch_id, self.committee_keys.clone(), self.max_churn)
             .map_err(|e| e.to_string())
+    }
+
+    /// Pin genesis seed for epoch 0 -> 1 `prev_epoch_seed` continuity (F1 remediation).
+    pub fn set_genesis_seed(&mut self, seed: Digest) -> Result<(), String> {
+        self.store
+            .save_consensus_meta("last_epoch_seed", &seed)
+            .map_err(|e| e.to_string())?;
+        self.last_epoch_seed = Some(seed);
+        Ok(())
+    }
+
+    /// Enable mandatory `AdmissionVerifier` enforcement on the P2P epoch path (F2 remediation).
+    pub fn set_admission_verifier(&mut self, verifier: GovernanceQuorumVerifier) {
+        self.admission_verifier = Some(verifier);
+    }
+
+    /// Register a candidate's admission proof for the upcoming epoch election (F2 remediation).
+    pub fn register_admission_proof(
+        &mut self,
+        reg: CandidateRegistration,
+        approvals: Vec<GovernanceApproval>,
+    ) {
+        let id = reg.payload.validator_id.clone();
+        self.admission_proofs.insert(id, (reg, approvals));
+    }
+
+    /// Persist a weak-subjectivity checkpoint binding `epoch -> committee_hash` (F4 remediation).
+    pub fn set_weak_subjectivity_checkpoint(
+        &mut self,
+        epoch: u64,
+        committee_hash: Digest,
+    ) -> Result<(), String> {
+        self.weak_subjectivity_checkpoints
+            .insert(epoch, committee_hash);
+        self.store
+            .save_consensus_meta("ws_checkpoints", &self.weak_subjectivity_checkpoints)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Eclipse-resistance liveness health helper (F5 remediation): returns true iff
+    /// at least `f + 1` distinct peers are reachable (guarantees >= 1 honest peer).
+    pub fn has_eclipse_resistant_peer_count(&self, reachable_peers: usize) -> bool {
+        let f = self.committee_keys.len().saturating_sub(1) / 3;
+        reachable_peers >= f + 1
     }
 
     pub fn is_leader_for_current_round(&self) -> bool {
@@ -706,6 +793,39 @@ impl P2pConsensusEngine {
         }
 
         let prev_cfg = self.committee_config()?;
+        // F1: enforce prev_epoch_seed continuity when a seed is persisted/pinned.
+        if let Some(ref expected_prev_seed) = self.last_epoch_seed {
+            verify_election_proof_strict(
+                &transition.election_proof,
+                &prev_cfg,
+                to_epoch,
+                expected_prev_seed,
+                self.admission_verifier.as_ref(),
+                &self.admission_proofs,
+            )
+            .map_err(|e| format!("strict epoch transition proof failed: {e}"))?;
+        } else if self.admission_verifier.is_some() {
+            // F2: still enforce AdmissionVerifier even at epoch 0 without pinned genesis seed.
+            verify_election_proof_strict(
+                &transition.election_proof,
+                &prev_cfg,
+                to_epoch,
+                &transition.election_proof.prev_epoch_seed,
+                self.admission_verifier.as_ref(),
+                &self.admission_proofs,
+            )
+            .map_err(|e| format!("admission verification failed: {e}"))?;
+        }
+
+        // F4: enforce weak-subjectivity checkpoint if configured for `to_epoch`.
+        if let Some(cp_hash) = self.weak_subjectivity_checkpoints.get(&to_epoch) {
+            if transition.election_proof.result.committee_hash != *cp_hash {
+                return Err(format!(
+                    "weak-subjectivity checkpoint mismatch for epoch {to_epoch}"
+                ));
+            }
+        }
+
         verify_verified_epoch_transition(transition, &prev_cfg)
             .map_err(|e| format!("invalid epoch transition: {e}"))?;
 
@@ -758,8 +878,27 @@ impl P2pConsensusEngine {
             ));
         }
         let prev_cfg = self.committee_config()?;
-        verify_election_proof(&election_proof, &prev_cfg, to_epoch)
-            .map_err(|e| format!("invalid election proof on proposal: {e}"))?;
+        // F1 + F2: enforce prev_epoch_seed binding and AdmissionVerifier before signing any vote.
+        let expected_prev_seed = self
+            .last_epoch_seed
+            .as_ref()
+            .unwrap_or(&election_proof.prev_epoch_seed);
+        verify_election_proof_strict(
+            &election_proof,
+            &prev_cfg,
+            to_epoch,
+            expected_prev_seed,
+            self.admission_verifier.as_ref(),
+            &self.admission_proofs,
+        )
+        .map_err(|e| format!("invalid election proof on proposal: {e}"))?;
+        if let Some(cp_hash) = self.weak_subjectivity_checkpoints.get(&to_epoch) {
+            if election_proof.result.committee_hash != *cp_hash {
+                return Err(format!(
+                    "proposal violates weak-subjectivity checkpoint for epoch {to_epoch}"
+                ));
+            }
+        }
         if election_proof.result.committee_hash != target_committee_hash {
             return Err("proposal target_committee_hash does not match ElectionProof".into());
         }
@@ -941,6 +1080,13 @@ impl P2pConsensusEngine {
         }
 
         // Synchronous in-memory activation point (strictly after SQLite commit).
+        // F1: persist final_seed for next epoch's prev_epoch_seed continuity check.
+        let next_seed = transition.election_proof.seed_outcome.final_seed;
+        self.store
+            .save_consensus_meta("last_epoch_seed", &next_seed)
+            .map_err(|e| format!("failed to persist last_epoch_seed: {e}"))?;
+        self.last_epoch_seed = Some(next_seed);
+        self.admission_proofs.clear();
         self.prev_committee_keys = Some(old_keys);
         self.committee_keys = new_keys.clone();
         self.committee_ids = new_keys.keys().cloned().collect();

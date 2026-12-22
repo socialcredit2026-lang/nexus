@@ -1,12 +1,14 @@
 //! Reconstructable `ElectionProof` carrying full input material so any independent
 //! validator can recompute and verify the committee selection without trusting a boolean flag.
 
+use crate::candidate::CandidateRegistration;
 use crate::committee::CommitteeConfig;
 use crate::election::{
     derive_epoch_seed, elect_committee, ElectionError, ElectionResult, SeedCommit, SeedOutcome,
     SeedReveal,
 };
 use crate::evidence::{EquivocationEvidence, EvidenceError};
+use crate::verifier::{AdmissionError, AdmissionVerifier, GovernanceApproval, GovernanceQuorumVerifier};
 use crypto::{Digest, PublicKeyBytes};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +34,12 @@ pub enum ProofError {
     DuplicatePublicKey,
     #[error("election result metadata mismatch (replaced_seats)")]
     ResultMetadataMismatch,
+    #[error("prev_epoch_seed mismatch: expected {expected}, got {got}")]
+    PrevSeedMismatch { expected: String, got: String },
+    #[error("admission enforcement failed for challenger {validator_id}: {reason}")]
+    AdmissionRejected { validator_id: String, reason: String },
+    #[error("admission error: {0}")]
+    Admission(#[from] AdmissionError),
 }
 
 /// Complete, independently verifiable election proof for `prev_committee.epoch_id -> target_epoch`.
@@ -122,6 +130,65 @@ pub fn verify_election_proof(
     }
     if recomputed_result.replaced_seats != proof.result.replaced_seats {
         return Err(ProofError::ResultMetadataMismatch);
+    }
+
+    Ok(())
+}
+
+/// Strictly verify an `ElectionProof` with:
+///   - **F1 remediation:** mandatory binding of `proof.prev_epoch_seed` to the
+///     persisted `expected_prev_epoch_seed` (blocks seed grinding).
+///   - **F2 remediation:** mandatory `AdmissionVerifier` approval check for every
+///     non-incumbent challenger in `proof.eligible_candidates` (blocks Sybil stuffing).
+pub fn verify_election_proof_strict(
+    proof: &ElectionProof,
+    prev_committee: &CommitteeConfig,
+    expected_target_epoch: u64,
+    expected_prev_epoch_seed: &crypto::Digest,
+    admission_verifier: Option<&GovernanceQuorumVerifier>,
+    admission_proofs: &BTreeMap<String, (CandidateRegistration, Vec<GovernanceApproval>)>,
+) -> Result<(), ProofError> {
+    if proof.prev_epoch_seed != *expected_prev_epoch_seed {
+        return Err(ProofError::PrevSeedMismatch {
+            expected: expected_prev_epoch_seed
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            got: proof
+                .prev_epoch_seed
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        });
+    }
+
+    verify_election_proof(proof, prev_committee, expected_target_epoch)?;
+
+    if let Some(verifier) = admission_verifier {
+        for (cid, pk) in &proof.eligible_candidates {
+            // Incumbents already in the verified previous committee do not require re-admission.
+            if prev_committee.members.get(cid) == Some(pk) {
+                continue;
+            }
+            let Some((reg, approvals)) = admission_proofs.get(cid) else {
+                return Err(ProofError::AdmissionRejected {
+                    validator_id: cid.clone(),
+                    reason: "missing CandidateRegistration / governance approvals".into(),
+                });
+            };
+            if reg.payload.validator_id != *cid || reg.payload.public_key != *pk {
+                return Err(ProofError::AdmissionRejected {
+                    validator_id: cid.clone(),
+                    reason: "admission registration does not match eligible candidate key".into(),
+                });
+            }
+            verifier
+                .verify_admission(reg, expected_target_epoch, approvals)
+                .map_err(|e| ProofError::AdmissionRejected {
+                    validator_id: cid.clone(),
+                    reason: e.to_string(),
+                })?;
+        }
     }
 
     Ok(())

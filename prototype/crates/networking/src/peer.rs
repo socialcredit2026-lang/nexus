@@ -130,4 +130,22 @@ impl PeerRegistry {
     pub fn state_of(&self, peer_id: &PeerId) -> Option<PeerState> {
         self.peers.get(peer_id).map(|e| e.state)
     }
+
+    /// Eclipse-resistance health check (remediates v0.14 F5): returns true only if
+    /// at least `min_honest_diversity` distinct validators are currently authenticated
+    /// (recommended: `f + 1` so at least one peer is honest under `|Byz| <= f`).
+    pub fn eclipse_health(&self, min_honest_diversity: usize) -> bool {
+        let count = self
+            .peers
+            .values()
+            .filter(|e| {
+                e.state == PeerState::Authenticated
+                    && e.epoch_id == self.active_epoch
+                    && !self.revoked_peers.contains(&e.peer_id)
+            })
+            .map(|e| &e.validator_id)
+            .collect::<BTreeSet<_>>()
+            .len();
+        count >= min_honest_diversity
+    }
 }

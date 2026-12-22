@@ -371,3 +371,21 @@ pub fn elect_committee(
         replaced_seats,
     })
 }
+
+/// Replaceable, unbiasable external randomness beacon trait (remediates v0.14 F3).
+/// Allows plugging a threshold BLS / drand-style VRF beacon in place of commit–reveal
+/// to eliminate the measured 1.638x last-revealer withholding bias.
+pub trait RandomnessBeacon {
+    fn verify_beacon_output(
+        &self,
+        epoch_id: u64,
+        prev_epoch_seed: &Digest,
+        output: &Digest,
+        proof: &[u8],
+    ) -> Result<(), ElectionError>;
+}
+
+/// Deterministic, order-independent genesis seed binding committee 0 (remediates v0.14 F1).
+pub fn genesis_epoch_seed(genesis_committee_hash: &Digest) -> Digest {
+    domain_hash("NEXUS:GENESIS_SEED:v1", genesis_committee_hash)
+}

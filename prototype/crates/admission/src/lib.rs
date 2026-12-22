@@ -19,11 +19,11 @@ pub mod verifier;
 pub use candidate::{CandidatePayload, CandidateRegistration};
 pub use committee::{CommitteeConfig, CommitteeMember};
 pub use election::{
-    derive_epoch_seed, elect_committee, eligible_set_root, ElectionResult, SeedCommit,
-    SeedCommitPayload, SeedOutcome, SeedReveal, SeedRevealPayload,
+    derive_epoch_seed, elect_committee, eligible_set_root, genesis_epoch_seed, ElectionResult,
+    RandomnessBeacon, SeedCommit, SeedCommitPayload, SeedOutcome, SeedReveal, SeedRevealPayload,
 };
-pub use evidence::{EquivocationEvidence, EquivocationKind};
-pub use proof::{verify_election_proof, ElectionProof};
+pub use evidence::{EquivocationEvidence, EquivocationKind, EtcEquivocationEvidence};
+pub use proof::{verify_election_proof, verify_election_proof_strict, ElectionProof, ProofError};
 pub use transition::{verify_verified_epoch_transition, TransitionError, VerifiedEpochTransition};
 pub use verifier::{
     AdmissionError, AdmissionVerifier, GovernanceApproval, GovernanceApprovalPayload,
