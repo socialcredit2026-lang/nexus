@@ -1,0 +1,43 @@
+{
+  "schema_version": "nexus-v0.32.1-signed-evidence-bundle/1",
+  "host_identity": {
+    "host_id": "<unique-host-id>",
+    "validator_id": "V1",
+    "validator_pubkey_hex": "<64-hex-ed25519-pubkey>",
+    "attestation_signature_hex": "<128-hex-ed25519-sig>"
+  },
+  "independence": {
+    "operator_entity": "OP_ALPHA",
+    "operator_entity_pubkey_hex": "<64-hex-ed25519-entity-pubkey>",
+    "provider": "PROV_A",
+    "asn": 64501,
+    "region": "eu-central",
+    "admin_domain": "op-alpha.example"
+  },
+  "execution": {
+    "timestamp_unix": 0,
+    "software_version": "nexus-v0.32.1",
+    "git_commit": "<commit-sha>",
+    "effective_config_sha256": "<64-hex-sha256>",
+    "results": {
+      "quic_mtls13": "PASS",
+      "provider_loss": "PASS",
+      "geo_partition": "PASS",
+      "offline_rotation": "PASS",
+      "backup_restore_hwm": "PASS",
+      "no_unilateral_finality": "PASS"
+    }
+  },
+  "integrity": {
+    "session_id": "<unique-deployment-session-id>",
+    "log_hashes": {
+      "quic-handshake.log": "<64-hex-sha256>",
+      "provider-loss.log": "<64-hex-sha256>",
+      "geo-partition.log": "<64-hex-sha256>",
+      "offline-rotation.log": "<64-hex-sha256>",
+      "backup-restore.log": "<64-hex-sha256>",
+      "unilateral-rejection.log": "<64-hex-sha256>"
+    },
+    "manifest_signature_hex": "<128-hex-ed25519-sig-by-validator_pubkey>"
+  }
+}
