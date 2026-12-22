@@ -24,9 +24,12 @@ pub use beacon::{
     BEACON_OUTPUT_DOMAIN, BEACON_SHARE_DOMAIN, FIELD_PRIME,
 };
 pub use dkg::{
-    combine_epoch_beacon, commit_dkg_share, dkg_aggregate_share, dkg_deal_participant,
-    BeaconMessage, DkgCommitment, DkgCommitmentPayload, DkgComplaint, DkgComplaintPayload,
-    DkgError, DkgShare, EpochBeaconShare, EpochBeaconSharePayload, DKG_PROTOCOL_DOMAIN,
+    combine_beacon_for_certified_session, combine_epoch_beacon, commit_dkg_share,
+    compute_commitments_root, compute_complaints_root, compute_qual_hash, derive_dkg_qual_result,
+    dkg_aggregate_share, dkg_deal_participant, verify_dkg_qual_certificate, BeaconMessage,
+    DkgCommitment, DkgCommitmentPayload, DkgComplaint, DkgComplaintPayload, DkgError,
+    DkgQualCertificate, DkgQualVote, DkgSessionResult, DkgShare, EpochBeaconShare,
+    EpochBeaconSharePayload, DKG_PROTOCOL_DOMAIN,
 };
 
 pub use candidate::{CandidatePayload, CandidateRegistration};
