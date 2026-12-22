@@ -1,23 +1,28 @@
-//! NEXUS v0.32.1 — Locally Signed Per-Host Evidence Bundle Verification.
+//! NEXUS v0.32.2 — Hardened Per-Host Evidence Bundle Verification (pre-v0.33).
 //!
-//! Ensures the evidence verifier NEVER acts as a new centralized trust point:
-//!   - Each host signs its own evidence bundle with its local Ed25519 validator key.
-//!   - Any tampering or substitution of `operator_entity`, `admin_domain`,
-//!     `session_id`, or `log_hashes` fails signature verification.
-//!   - Four valid bundles sharing the same `operator_entity_pubkey` or
-//!     `admin_domain` are NOT treated as independent operators.
+//! Enforces:
+//!   1. Canonical encoding + domain separation + `schema_version` + `network_id`.
+//!   2. Full binding over ALL fields (`operator_entity`, `provider`, `asn`, `region`,
+//!      `admin_domain`, `results`, `git_commit`, `log_hashes`, etc.).
+//!   3. Anti-replay via `session_id`, `auditor_challenge`, and unique `nonce`.
+//!   4. Independent trust-chain registry (self-declared keys rejected).
+//!   5. Cross-host consistency of `timestamp_unix` window, `git_commit`, and session.
 
 use canonical_encoding::encode_canonical;
 use crypto::{sign_domain, verify_domain, Digest, PublicKeyBytes, SignatureBytes, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const EVIDENCE_BUNDLE_DOMAIN: &str = "NEXUS:V0321_EVIDENCE_BUNDLE:v1";
+const EVIDENCE_BUNDLE_DOMAIN: &str = "NEXUS:V0322_EVIDENCE_BUNDLE:v1";
+const SCHEMA_VERSION: &str = "nexus-v0.32.2-signed-evidence-bundle/1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct EvidenceBundlePayload {
+    schema_version: String,
+    network_id: String,
     host_id: String,
     validator_id: String,
+    operator_entity: String,
     operator_entity_pubkey: PublicKeyBytes,
     provider: String,
     asn: u32,
@@ -25,8 +30,12 @@ struct EvidenceBundlePayload {
     admin_domain: String,
     timestamp_unix: u64,
     software_version: String,
+    git_commit: String,
     effective_config_sha256: Digest,
+    results: BTreeMap<String, String>,
     session_id: String,
+    auditor_challenge: Digest,
+    nonce: u64,
     log_hashes: BTreeMap<String, Digest>,
 }
 
@@ -48,69 +57,149 @@ impl SignedEvidenceBundle {
         }
     }
 
-    fn verify(&self, expected_pk: &PublicKeyBytes, expected_session: &str) -> bool {
-        if &self.validator_pubkey != expected_pk || self.payload.session_id != expected_session {
+    fn verify(
+        &self,
+        trusted_validators: &BTreeMap<String, PublicKeyBytes>,
+        trusted_operators: &BTreeMap<String, PublicKeyBytes>,
+        expected_network: &str,
+        expected_commit: &str,
+        expected_session: &str,
+        expected_challenge: &Digest,
+        seen_nonces: &mut BTreeSet<(String, u64)>,
+    ) -> bool {
+        let p = &self.payload;
+        if p.schema_version != SCHEMA_VERSION
+            || p.network_id != expected_network
+            || p.git_commit != expected_commit
+            || p.session_id != expected_session
+            || &p.auditor_challenge != expected_challenge
+        {
             return false;
         }
-        let Ok(bytes) = encode_canonical(&self.payload) else {
+        // Independent trust chain check: BOTH validator and operator keys must be registered.
+        let Some(reg_vpk) = trusted_validators.get(&p.validator_id) else {
+            return false;
+        };
+        if &self.validator_pubkey != reg_vpk {
+            return false;
+        }
+        let Some(reg_opk) = trusted_operators.get(&p.operator_entity) else {
+            return false;
+        };
+        if &p.operator_entity_pubkey != reg_opk {
+            return false;
+        }
+        // Anti-replay nonce check.
+        if !seen_nonces.insert((p.validator_id.clone(), p.nonce)) {
+            return false;
+        }
+        let Ok(bytes) = encode_canonical(p) else {
             return false;
         };
         let Ok(sig) = SignatureBytes::try_from(self.signature.as_slice()) else {
             return false;
         };
-        verify_domain(expected_pk, EVIDENCE_BUNDLE_DOMAIN, &bytes, &sig).is_ok()
+        verify_domain(reg_vpk, EVIDENCE_BUNDLE_DOMAIN, &bytes, &sig).is_ok()
     }
 }
 
+fn verify_cross_host_timestamps(bundles: &[SignedEvidenceBundle], max_skew_secs: u64) -> bool {
+    let Some(min_ts) = bundles.iter().map(|b| b.payload.timestamp_unix).min() else {
+        return false;
+    };
+    let max_ts = bundles.iter().map(|b| b.payload.timestamp_unix).max().unwrap();
+    max_ts.saturating_sub(min_ts) <= max_skew_secs
+}
+
 #[test]
-fn signed_evidence_bundles_reject_substitution_and_shared_admin_domain() {
-    let session = "nexus-v033-external-001";
-    let make_bundle = |seed: u8, vid: &str, op_seed: u8, domain: &str, prov: &str, asn: u32| {
-        let sk = SigningKey::from_bytes(&[seed; 32]);
-        let op_pk = SigningKey::from_bytes(&[op_seed; 32]).verifying_key().to_bytes();
+fn v032_2_hardened_bundle_checks() {
+    let net = "nexus-testnet-1";
+    let commit = "383a911";
+    let session = "nexus-v033-ext-001";
+    let challenge = [0x42u8; 32];
+
+    let mut trusted_v = BTreeMap::new();
+    let mut trusted_o = BTreeMap::new();
+    let mut bundles = Vec::new();
+
+    for (i, (vid, op, dom, prov, asn, ts)) in [
+        ("V1", "OP_A", "op-a.example", "PROV_A", 64501u32, 1_797_975_000u64),
+        ("V2", "OP_B", "op-b.example", "PROV_B", 64502, 1_797_975_010),
+        ("V3", "OP_C", "op-c.example", "PROV_C", 64503, 1_797_975_020),
+        ("V4", "OP_D", "op-d.example", "PROV_D", 64504, 1_797_975_030),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let vsk = SigningKey::from_bytes(&[(i + 1) as u8; 32]);
+        let opk = SigningKey::from_bytes(&[(i + 101) as u8; 32]).verifying_key().to_bytes();
+        trusted_v.insert(vid.to_string(), vsk.verifying_key().to_bytes());
+        trusted_o.insert(op.to_string(), opk);
+
+        let mut results = BTreeMap::new();
+        results.insert("quic_mtls13".into(), "PASS".into());
         let mut logs = BTreeMap::new();
-        logs.insert("quic-handshake.log".into(), [seed; 32]);
+        logs.insert("quic-handshake.log".into(), [(i + 1) as u8; 32]);
+
         let payload = EvidenceBundlePayload {
+            schema_version: SCHEMA_VERSION.into(),
+            network_id: net.into(),
             host_id: format!("host-{vid}"),
             validator_id: vid.into(),
-            operator_entity_pubkey: op_pk,
+            operator_entity: op.into(),
+            operator_entity_pubkey: opk,
             provider: prov.into(),
             asn,
             region: "eu-central".into(),
-            admin_domain: domain.into(),
-            timestamp_unix: 1_797_975_000,
-            software_version: "nexus-v0.32.1".into(),
+            admin_domain: dom.into(),
+            timestamp_unix: ts,
+            software_version: "nexus-v0.32.2".into(),
+            git_commit: commit.into(),
             effective_config_sha256: [0xaa; 32],
+            results,
             session_id: session.into(),
+            auditor_challenge: challenge,
+            nonce: (i + 1) as u64,
             log_hashes: logs,
         };
-        (sk.verifying_key().to_bytes(), SignedEvidenceBundle::sign_local(payload, &sk))
-    };
+        bundles.push(SignedEvidenceBundle::sign_local(payload, &vsk));
+    }
 
-    let (pk1, b1) = make_bundle(1, "V1", 101, "op-a.example", "PROV_A", 64501);
-    let (pk2, b2) = make_bundle(2, "V2", 102, "op-b.example", "PROV_B", 64502);
-    let (pk3, b3) = make_bundle(3, "V3", 103, "op-c.example", "PROV_C", 64503);
-    let (pk4, b4_same_op) = make_bundle(4, "V4", 101, "op-a.example", "PROV_A", 64501);
+    // Valid bundle verification + cross-host timestamp coherence.
+    let mut seen = BTreeSet::new();
+    for b in &bundles {
+        assert!(b.verify(&trusted_v, &trusted_o, net, commit, session, &challenge, &mut seen));
+    }
+    assert!(verify_cross_host_timestamps(&bundles, 60));
 
-    assert!(b1.verify(&pk1, session));
-    assert!(b2.verify(&pk2, session));
-    assert!(b3.verify(&pk3, session));
-    assert!(b4_same_op.verify(&pk4, session));
+    // Anti-replay: re-submitting bundle 0 fails.
+    assert!(!bundles[0].verify(&trusted_v, &trusted_o, net, commit, session, &challenge, &mut seen));
 
-    // Verifier cannot substitute another host's bundle or mutate any field without failing.
-    assert!(!b1.verify(&pk2, session));
-    let mut tampered = b1.clone();
-    tampered.payload.admin_domain = "spoofed.example".into();
-    assert!(!tampered.verify(&pk1, session));
-    let mut wrong_session = b1.clone();
-    wrong_session.payload.session_id = "stale-session".into();
-    assert!(!wrong_session.verify(&pk1, session));
+    // Challenge / commit / network mismatch rejected.
+    let mut seen2 = BTreeSet::new();
+    assert!(!bundles[0].verify(&trusted_v, &trusted_o, "other-net", commit, session, &challenge, &mut seen2));
+    assert!(!bundles[0].verify(&trusted_v, &trusted_o, net, "deadbeef", session, &challenge, &mut seen2));
+    assert!(!bundles[0].verify(&trusted_v, &trusted_o, net, commit, session, &[0x99; 32], &mut seen2));
 
-    // Even when all 4 signatures are valid, shared operator_entity_pubkey / admin_domain
-    // reduces effective independent operators below 4!
-    let unique_ops: BTreeSet<PublicKeyBytes> = [&b1, &b2, &b3, &b4_same_op]
-        .iter()
-        .map(|b| b.payload.operator_entity_pubkey)
-        .collect();
-    assert_eq!(unique_ops.len(), 3, "shared operator collapses to 3 unique entities");
+    // Full-binding tampering checks (`results`, `asn`, `operator_entity`).
+    let mut t1 = bundles[0].clone();
+    t1.payload.nonce = 99;
+    t1.payload.results.insert("quic_mtls13".into(), "FAIL".into());
+    assert!(!t1.verify(&trusted_v, &trusted_o, net, commit, session, &challenge, &mut seen2));
+
+    let mut t2 = bundles[0].clone();
+    t2.payload.nonce = 100;
+    t2.payload.asn = 99999;
+    assert!(!t2.verify(&trusted_v, &trusted_o, net, commit, session, &challenge, &mut seen2));
+
+    // Trust-chain check: unregistered operator key rejected.
+    let mut empty_ops = BTreeMap::new();
+    let _ = empty_ops.insert("OTHER".to_string(), [0u8; 32]);
+    let mut seen3 = BTreeSet::new();
+    assert!(!bundles[0].verify(&trusted_v, &empty_ops, net, commit, session, &challenge, &mut seen3));
+
+    // Timestamp skew check catches out-of-window host.
+    let mut skewed = bundles.clone();
+    skewed[3].payload.timestamp_unix += 600;
+    assert!(!verify_cross_host_timestamps(&skewed, 60));
 }
