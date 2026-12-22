@@ -63,10 +63,23 @@ pub fn derive_required_validators_from_committee(
     committee_keys.keys().cloned().collect()
 }
 
+/// Explicit status of an external high-water mark anchor (avoids using magic
+/// sentinel integers like `u64::MAX` that could be confused with a valid generation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnchorStatus {
+    Available(u64),
+    Unavailable,
+}
+
 /// Independent high-water mark anchor stored **outside** the SQLite database's
 /// rollback domain (e.g. HSM monotonic counter, remote quorum anchor, or append-only log).
 pub trait ExternalHighWaterMark {
     fn current_hwm_generation(&self) -> u64;
+
+    /// Preferred explicit API distinguishing unavailability from any numeric generation.
+    fn anchor_status(&self) -> AnchorStatus {
+        AnchorStatus::Available(self.current_hwm_generation())
+    }
 }
 
 /// Canonical payload signed by a validator attesting erasure of its `share_generation`.
@@ -348,12 +361,16 @@ impl ErasureBarrierState {
     }
 
     /// Reject any snapshot whose generation trails an independent [`ExternalHighWaterMark`]
-    /// anchor stored outside the database's rollback domain.
+    /// anchor stored outside the database's rollback domain, OR when the anchor reports
+    /// [`AnchorStatus::Unavailable`] (strict fail-closed without magic sentinels).
     pub fn verify_against_external_anchor(
         snapshot_gen: u64,
         anchor: &dyn ExternalHighWaterMark,
     ) -> Result<(), BlsError> {
-        Self::verify_not_rolled_back(snapshot_gen, anchor.current_hwm_generation())
+        match anchor.anchor_status() {
+            AnchorStatus::Available(hwm) => Self::verify_not_rolled_back(snapshot_gen, hwm),
+            AnchorStatus::Unavailable => Err(BlsError::BindingMismatch),
+        }
     }
 
     /// Verify that `required_validators` matches the FULL authenticated committee set

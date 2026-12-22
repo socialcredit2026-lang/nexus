@@ -20,9 +20,9 @@ use threshold_bls::{
     aggregate_group_public_keys, apply_resharing_commitments, combine_context_certificate,
     deal_zero_constant_reshare, derive_required_validators_from_committee,
     feldman_deal_participant, scalar_from_seed, sign_context_partial, verify_context_partial,
-    BeaconContext, BlsError, ErasureAssuranceLevel, ErasureBarrierState, ExternalHighWaterMark,
-    GroupPublicKeys, RotationBarrierPhase, ShareErasureAttestation, ShareErasureAttestationPayload,
-    ShareErasureCertificate, ERASURE_POLICY_VERSION_V1,
+    BeaconContext, BlsError, AnchorStatus, ErasureAssuranceLevel, ErasureBarrierState,
+    ExternalHighWaterMark, GroupPublicKeys, RotationBarrierPhase, ShareErasureAttestation,
+    ShareErasureAttestationPayload, ShareErasureCertificate, ERASURE_POLICY_VERSION_V1,
 };
 
 struct FaultableAnchor {
@@ -30,8 +30,14 @@ struct FaultableAnchor {
 }
 impl ExternalHighWaterMark for FaultableAnchor {
     fn current_hwm_generation(&self) -> u64 {
-        // When unavailable, fail closed by returning u64::MAX so no stale boot passes.
-        self.hwm.unwrap_or(u64::MAX)
+        self.hwm.unwrap_or(0)
+    }
+
+    fn anchor_status(&self) -> AnchorStatus {
+        match self.hwm {
+            Some(g) => AnchorStatus::Available(g),
+            None => AnchorStatus::Unavailable,
+        }
     }
 }
 
