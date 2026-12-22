@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+admission.workspace = true
 bls12_381 = { version = "0.8", features = ["alloc", "experimental", "groups", "pairings"] }
 canonical-encoding.workspace = true
 crypto.workspace = true

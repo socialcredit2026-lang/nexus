@@ -10,8 +10,13 @@
 //!   - **Strict NO-fallback policy**: `< t` valid shares return `InsufficientThreshold`
 //!   - **Cross-epoch & cross-committee binding** via canonical `BlsBeaconMessage`
 
+pub mod election_bridge;
 pub mod resharing;
 pub use bls12_381;
+pub use election_bridge::{
+    build_bls_election_proof, derive_election_seed_from_bls, verify_bls_election_proof,
+    BlsElectionProof, BEACON_ELECTION_SEED_DOMAIN,
+};
 pub use resharing::{
     apply_resharing_commitments, deal_zero_constant_reshare, group_pk_hash,
     reshare_commitments_root, reshare_qual_hash, verify_share_rotation_certificate,

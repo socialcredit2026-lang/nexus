@@ -1549,6 +1549,7 @@ dependencies = [
 name = "threshold-bls"
 version = "0.1.0"
 dependencies = [
+ "admission",
  "bls12_381",
  "canonical-encoding",
  "crypto",
@@ -1691,6 +1692,7 @@ dependencies = [
  "serde",
  "serde_json",
  "storage",
+ "threshold-bls",
  "tokio",
 ]
 
