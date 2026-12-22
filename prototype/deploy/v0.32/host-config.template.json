@@ -1,0 +1,32 @@
+{
+  "schema_version": "nexus-v0.32-host-config/1",
+  "validator_id": "V1",
+  "operator_entity": "OP_ALPHA",
+  "operator_entity_pubkey_hex": "<64-hex-ed25519-pubkey>",
+  "provider": "PROV_A",
+  "asn": 64501,
+  "region": "eu-central",
+  "admin_domain": "op-alpha.example",
+  "quic_listen_addr": "0.0.0.0:4433",
+  "external_hwm_anchor": {
+    "type": "independent_quorum_or_hsm",
+    "status_api": "AnchorStatus"
+  },
+  "tls_policy": {
+    "version": "TLS1.3-only",
+    "allowed_cipher_suites": [
+      "TLS13_AES_256_GCM_SHA384",
+      "TLS13_AES_128_GCM_SHA256",
+      "TLS13_CHACHA20_POLY1305_SHA256"
+    ],
+    "session_tickets_enabled": false
+  },
+  "key_policy": {
+    "generate_locally": true,
+    "allow_private_key_export": false
+  },
+  "erasure_policy": {
+    "policy_version": 1,
+    "min_assurance_level": "StorageVerified"
+  }
+}
