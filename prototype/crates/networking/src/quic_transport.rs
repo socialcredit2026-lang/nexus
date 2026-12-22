@@ -38,8 +38,27 @@ pub const NEXUS_QUIC_ALPN: &[u8] = b"nexus-p2p/1";
 pub const TLS_CERT_HASH_DOMAIN: &str = "NEXUS:TLS_CERT_DER:v1";
 pub const TLS_CERT_BINDING_DOMAIN: &str = "NEXUS:TLS_CERT_BINDING:v1";
 
+/// Single centralized TLS 1.3 `CryptoProvider` selection point for QUIC transport.
+///
+/// `rustls 0.23.49` deprecates `ring::default_provider()` because `ring` does not
+/// bundle post-quantum hybrid key-exchange groups (e.g. X25519MLKEM768).
+/// We retain `ring` explicitly for this prototype because:
+///   1. `ring` is already pinned in `Cargo.lock` (zero new C/CMake/NASM toolchain deps).
+///   2. Both `build_quic_server_config` and `build_quic_client_config` pass this provider
+///      explicitly via `builder_with_provider(...)` rather than relying on global state.
+///   3. Post-quantum readiness of the full protocol (TLS key exchange, X.509 certs,
+///      Ed25519 transport/consensus signatures, and BLS12-381 beacon) is evaluated separately
+///      from this provider-selection warning.
+fn nexus_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
+/// Optionally install the centralized provider as process default if no provider is set.
 pub fn ensure_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = nexus_crypto_provider();
+    let _ = rustls::crypto::CryptoProvider::install_default((*provider).clone());
 }
 
 pub fn cert_der_hash(cert_der: &[u8]) -> Digest {
@@ -271,8 +290,7 @@ pub fn build_quic_server_config(
     local_cert: &QuicPeerCert,
     allowed_clients: &AllowedCertSet,
 ) -> Result<ServerConfig, NetworkError> {
-    ensure_ring_provider();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = nexus_crypto_provider();
     let client_verifier = Arc::new(PinnedClientVerifier {
         allowed: allowed_clients.hashes.clone(),
         provider: provider.clone(),
@@ -295,8 +313,7 @@ pub fn build_quic_client_config(
     local_cert: &QuicPeerCert,
     allowed_servers: &AllowedCertSet,
 ) -> Result<ClientConfig, NetworkError> {
-    ensure_ring_provider();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = nexus_crypto_provider();
     let server_verifier = Arc::new(PinnedServerVerifier {
         allowed: allowed_servers.hashes.clone(),
         provider: provider.clone(),
