@@ -11,6 +11,7 @@
 pub mod beacon;
 pub mod candidate;
 pub mod committee;
+pub mod dkg;
 pub mod election;
 pub mod evidence;
 pub mod proof;
@@ -21,6 +22,11 @@ pub use beacon::{
     analyze_committee_independence, deal_beacon_shares, lagrange_interpolate_zero, BeaconShare,
     BeaconSharePayload, CommitteeIndependenceReport, ThresholdBeaconVerifier, ValidatorInfraMeta,
     BEACON_OUTPUT_DOMAIN, BEACON_SHARE_DOMAIN, FIELD_PRIME,
+};
+pub use dkg::{
+    combine_epoch_beacon, commit_dkg_share, dkg_aggregate_share, dkg_deal_participant,
+    BeaconMessage, DkgCommitment, DkgCommitmentPayload, DkgComplaint, DkgComplaintPayload,
+    DkgError, DkgShare, EpochBeaconShare, EpochBeaconSharePayload, DKG_PROTOCOL_DOMAIN,
 };
 
 pub use candidate::{CandidatePayload, CandidateRegistration};
