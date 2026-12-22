@@ -10,7 +10,14 @@
 //!   - **Strict NO-fallback policy**: `< t` valid shares return `InsufficientThreshold`
 //!   - **Cross-epoch & cross-committee binding** via canonical `BlsBeaconMessage`
 
+pub mod resharing;
 pub use bls12_381;
+pub use resharing::{
+    apply_resharing_commitments, deal_zero_constant_reshare, group_pk_hash,
+    reshare_commitments_root, reshare_qual_hash, verify_share_rotation_certificate,
+    BlsShareRotationCertificate, BlsShareRotationPayload, BlsShareRotationVote, RotationOutcome,
+    VersionedBlsState,
+};
 use bls12_381::hash_to_curve::{ExpandMsgXmd, HashToCurve};
 use bls12_381::{pairing, G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
 use canonical_encoding::encode_canonical;
@@ -126,7 +133,7 @@ pub fn decode_g2(bytes: &[u8; 96]) -> Result<G2Projective, BlsError> {
 }
 
 /// Evaluate polynomial `coeffs[0] + coeffs[1]*x + ...` at `x` in BLS12-381 scalar field `F_r`.
-fn eval_poly_scalar(coeffs: &[Scalar], x: Scalar) -> Scalar {
+pub(crate) fn eval_poly_scalar(coeffs: &[Scalar], x: Scalar) -> Scalar {
     let mut acc = Scalar::ZERO;
     for c in coeffs.iter().rev() {
         acc = acc * x + c;
@@ -135,7 +142,7 @@ fn eval_poly_scalar(coeffs: &[Scalar], x: Scalar) -> Scalar {
 }
 
 /// Evaluate Feldman commitment polynomial `sum_k x^k * C_k` in G1.
-fn eval_commitment_g1(commitments: &[G1Projective], x: Scalar) -> G1Projective {
+pub(crate) fn eval_commitment_g1(commitments: &[G1Projective], x: Scalar) -> G1Projective {
     let mut acc = G1Projective::identity();
     for c in commitments.iter().rev() {
         acc = acc * x + c;
