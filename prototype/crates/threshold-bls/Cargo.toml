@@ -1,0 +1,15 @@
+[package]
+name = "threshold-bls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bls12_381 = { version = "0.8", features = ["alloc", "experimental", "groups", "pairings"] }
+canonical-encoding.workspace = true
+crypto.workspace = true
+ff = "0.13"
+group = "0.13"
+serde.workspace = true
+sha2 = "0.9"
+thiserror.workspace = true

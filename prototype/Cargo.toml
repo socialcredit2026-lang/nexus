@@ -11,6 +11,7 @@ members = [
     "crates/networking",
     "crates/storage",
     "crates/conformance",
+    "crates/threshold-bls",
     "crates/agent-api",
     "crates/validator-node",
     "crates/cluster-demo",
