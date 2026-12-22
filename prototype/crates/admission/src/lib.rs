@@ -8,6 +8,7 @@
 //! - [`election`]: Commit–reveal seed derivation + deterministic `elect_committee`
 //! - [`proof`]: Reconstructable `ElectionProof` and independent verification
 
+pub mod beacon;
 pub mod candidate;
 pub mod committee;
 pub mod election;
@@ -15,6 +16,12 @@ pub mod evidence;
 pub mod proof;
 pub mod transition;
 pub mod verifier;
+
+pub use beacon::{
+    analyze_committee_independence, deal_beacon_shares, lagrange_interpolate_zero, BeaconShare,
+    BeaconSharePayload, CommitteeIndependenceReport, ThresholdBeaconVerifier, ValidatorInfraMeta,
+    BEACON_OUTPUT_DOMAIN, BEACON_SHARE_DOMAIN, FIELD_PRIME,
+};
 
 pub use candidate::{CandidatePayload, CandidateRegistration};
 pub use committee::{CommitteeConfig, CommitteeMember};

@@ -9,4 +9,5 @@ canonical-encoding.workspace = true
 certificates.workspace = true
 crypto.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
