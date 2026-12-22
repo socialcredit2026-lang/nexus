@@ -1552,6 +1552,7 @@ dependencies = [
  "admission",
  "bls12_381",
  "canonical-encoding",
+ "certificates",
  "crypto",
  "ff",
  "group",
