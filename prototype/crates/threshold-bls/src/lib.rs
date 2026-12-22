@@ -10,6 +10,7 @@
 //!   - **Strict NO-fallback policy**: `< t` valid shares return `InsufficientThreshold`
 //!   - **Cross-epoch & cross-committee binding** via canonical `BlsBeaconMessage`
 
+pub use bls12_381;
 use bls12_381::hash_to_curve::{ExpandMsgXmd, HashToCurve};
 use bls12_381::{pairing, G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
 use canonical_encoding::encode_canonical;
@@ -95,7 +96,13 @@ pub fn encode_g1(p: &G1Projective) -> [u8; 48] {
 pub fn decode_g1(bytes: &[u8; 48]) -> Result<G1Projective, BlsError> {
     let opt = G1Affine::from_compressed(bytes);
     if opt.is_some().into() {
-        Ok(G1Projective::from(opt.unwrap()))
+        let aff = opt.unwrap();
+        // Reject point-at-infinity (identity) explicitly; `from_compressed` already
+        // enforces canonical compression and prime-order subgroup membership.
+        if bool::from(aff.is_identity()) {
+            return Err(BlsError::InvalidPoint);
+        }
+        Ok(G1Projective::from(aff))
     } else {
         Err(BlsError::InvalidPoint)
     }
@@ -108,7 +115,11 @@ pub fn encode_g2(p: &G2Projective) -> [u8; 96] {
 pub fn decode_g2(bytes: &[u8; 96]) -> Result<G2Projective, BlsError> {
     let opt = G2Affine::from_compressed(bytes);
     if opt.is_some().into() {
-        Ok(G2Projective::from(opt.unwrap()))
+        let aff = opt.unwrap();
+        if bool::from(aff.is_identity()) {
+            return Err(BlsError::InvalidPoint);
+        }
+        Ok(G2Projective::from(aff))
     } else {
         Err(BlsError::InvalidPoint)
     }
@@ -365,4 +376,217 @@ pub fn combine_threshold_bls(
     let sig_bytes = encode_g2(&agg);
     let out = domain_hash(BLS_OUT_DOMAIN, &sig_bytes);
     Ok((sig_bytes, out))
+}
+
+// ---------------------------------------------------------------------------
+// NEXUS v0.21 — Live Protocol Context & Typed QUIC Wire Messages
+// ---------------------------------------------------------------------------
+
+/// Canonical signing context binding every BLS share and certificate to an exact
+/// `(protocol_domain, epoch_id, committee_hash, dkg_session_id, beacon_round, message_hash)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BeaconContext {
+    pub protocol_domain: String,
+    pub epoch_id: u64,
+    pub committee_hash: Digest,
+    pub dkg_session_id: Digest,
+    pub beacon_round: u64,
+    pub message_hash: Digest,
+}
+
+impl BeaconContext {
+    pub fn new(
+        epoch_id: u64,
+        committee_hash: Digest,
+        dkg_session_id: Digest,
+        beacon_round: u64,
+        message_hash: Digest,
+    ) -> Self {
+        Self {
+            protocol_domain: BLS_PROTOCOL_DOMAIN.to_string(),
+            epoch_id,
+            committee_hash,
+            dkg_session_id,
+            beacon_round,
+            message_hash,
+        }
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, BlsError> {
+        encode_canonical(self).map_err(|e| BlsError::Encoding(e.to_string()))
+    }
+
+    /// Anti-replay slot key: `(epoch_id, committee_hash, dkg_session_id, beacon_round)`.
+    /// Exactly ONE `message_hash` may ever be signed per slot.
+    pub fn slot_key(&self) -> String {
+        let mut raw = Vec::with_capacity(8 + 32 + 32 + 8);
+        raw.extend_from_slice(&self.epoch_id.to_be_bytes());
+        raw.extend_from_slice(&self.committee_hash);
+        raw.extend_from_slice(&self.dkg_session_id);
+        raw.extend_from_slice(&self.beacon_round.to_be_bytes());
+        raw.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Complete, independently verifiable threshold BLS12-381 signature certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlsSignatureCertificate {
+    pub context: BeaconContext,
+    pub group_pk_bytes: Vec<u8>,
+    pub signature_bytes: Vec<u8>,
+    pub signer_indices: Vec<u64>,
+    pub beacon_output: Digest,
+}
+
+/// Explicitly typed v0.21 live QUIC protocol messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlsWireMessage {
+    BlsSessionInit {
+        context: BeaconContext,
+    },
+    PartialBlsSignature {
+        context: BeaconContext,
+        share_index: u64,
+        sig_bytes: Vec<u8>,
+    },
+    PartialBlsSignatureResponse {
+        context: BeaconContext,
+        share_index: u64,
+        accepted: bool,
+        reason: Option<String>,
+    },
+    BlsSignatureCertificate {
+        cert: BlsSignatureCertificate,
+    },
+    BlsSessionStatus {
+        context: BeaconContext,
+        shares_collected: usize,
+        threshold: usize,
+        finalized: bool,
+        beacon_output: Option<Digest>,
+    },
+}
+
+/// Sign a canonical `BeaconContext` using validator's secret share `S_j`.
+pub fn sign_context_partial(
+    context: &BeaconContext,
+    secret_share: Scalar,
+) -> Result<Vec<u8>, BlsError> {
+    let bytes = context.canonical_bytes()?;
+    let h = hash_to_g2(&bytes);
+    Ok(encode_g2(&(h * secret_share)).to_vec())
+}
+
+/// Verify a single partial BLS12-381 signature over `BeaconContext` against `PK_j`.
+pub fn verify_context_partial(
+    pk_j: &G1Projective,
+    context: &BeaconContext,
+    sig_bytes: &[u8],
+) -> Result<G2Projective, BlsError> {
+    if context.protocol_domain != BLS_PROTOCOL_DOMAIN {
+        return Err(BlsError::BindingMismatch);
+    }
+    let arr: [u8; 96] = sig_bytes.try_into().map_err(|_| BlsError::InvalidPoint)?;
+    let sig_pt = decode_g2(&arr)?;
+    let bytes = context.canonical_bytes()?;
+    if !verify_bls_pairing(pk_j, &bytes, &sig_pt) {
+        return Err(BlsError::InvalidSignature);
+    }
+    Ok(sig_pt)
+}
+
+/// Combine `t` verified partial signatures over `BeaconContext` into a `BlsSignatureCertificate`.
+pub fn combine_context_certificate(
+    group: &GroupPublicKeys,
+    context: &BeaconContext,
+    partials: &BTreeMap<u64, G2Projective>,
+) -> Result<BlsSignatureCertificate, BlsError> {
+    if context.protocol_domain != BLS_PROTOCOL_DOMAIN
+        || context.epoch_id != group.epoch_id
+        || context.committee_hash != group.committee_hash
+    {
+        return Err(BlsError::BindingMismatch);
+    }
+    if partials.len() < group.threshold {
+        return Err(BlsError::InsufficientThreshold {
+            got: partials.len(),
+            needed: group.threshold,
+        });
+    }
+    let chosen: Vec<(u64, G2Projective)> = partials
+        .iter()
+        .take(group.threshold)
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    let xs: Vec<Scalar> = chosen.iter().map(|&(i, _)| Scalar::from(i)).collect();
+    let mut agg = G2Projective::identity();
+    for (idx, (_, sig_j)) in chosen.iter().enumerate() {
+        agg += sig_j * lagrange_coeff_zero(xs[idx], &xs);
+    }
+    let bytes = context.canonical_bytes()?;
+    if !verify_bls_pairing(&group.group_pk, &bytes, &agg) {
+        return Err(BlsError::InvalidSignature);
+    }
+    let sig_bytes = encode_g2(&agg);
+    let beacon_output = domain_hash(BLS_OUT_DOMAIN, &sig_bytes);
+    Ok(BlsSignatureCertificate {
+        context: context.clone(),
+        group_pk_bytes: encode_g1(&group.group_pk).to_vec(),
+        signature_bytes: sig_bytes.to_vec(),
+        signer_indices: chosen.iter().map(|&(i, _)| i).collect(),
+        beacon_output,
+    })
+}
+
+/// Independently verify a `BlsSignatureCertificate` using ONLY `expected_group_pk`
+/// and canonical `BeaconContext` (zero trust in the combiner node!).
+pub fn verify_bls_certificate(
+    cert: &BlsSignatureCertificate,
+    expected_group_pk: &G1Projective,
+    expected_epoch: u64,
+    expected_committee_hash: &Digest,
+    expected_session_id: &Digest,
+    expected_threshold: usize,
+) -> Result<(), BlsError> {
+    let c = &cert.context;
+    if c.protocol_domain != BLS_PROTOCOL_DOMAIN
+        || c.epoch_id != expected_epoch
+        || c.committee_hash != *expected_committee_hash
+        || c.dkg_session_id != *expected_session_id
+    {
+        return Err(BlsError::BindingMismatch);
+    }
+    if cert.signer_indices.len() < expected_threshold {
+        return Err(BlsError::InsufficientThreshold {
+            got: cert.signer_indices.len(),
+            needed: expected_threshold,
+        });
+    }
+    let uniq: BTreeSet<u64> = cert.signer_indices.iter().copied().collect();
+    if uniq.len() != cert.signer_indices.len() {
+        return Err(BlsError::DuplicateShareIndex(0));
+    }
+    let pk_arr: [u8; 48] = cert
+        .group_pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| BlsError::InvalidPoint)?;
+    let cert_pk = decode_g1(&pk_arr)?;
+    if cert_pk != *expected_group_pk {
+        return Err(BlsError::BindingMismatch);
+    }
+    let sig_arr: [u8; 96] = cert
+        .signature_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| BlsError::InvalidPoint)?;
+    let sig_pt = decode_g2(&sig_arr)?;
+    let bytes = c.canonical_bytes()?;
+    if !verify_bls_pairing(expected_group_pk, &bytes, &sig_pt) {
+        return Err(BlsError::InvalidSignature);
+    }
+    if domain_hash(BLS_OUT_DOMAIN, &sig_arr) != cert.beacon_output {
+        return Err(BlsError::BindingMismatch);
+    }
+    Ok(())
 }

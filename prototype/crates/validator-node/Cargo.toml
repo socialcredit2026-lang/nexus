@@ -19,6 +19,7 @@ policy-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 storage.workspace = true
+threshold-bls = { path = "../threshold-bls" }
 tokio.workspace = true
 
 [dev-dependencies]
