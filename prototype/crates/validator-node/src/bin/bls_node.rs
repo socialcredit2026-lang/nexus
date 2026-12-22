@@ -424,6 +424,9 @@ async fn main() {
     let index: u64 = parse_arg("--index", "1").parse().expect("index");
     let epoch_id: u64 = parse_arg("--epoch", "1").parse().expect("epoch");
     let dkg_seed: u8 = parse_arg("--dkg-seed", "42").parse().expect("dkg-seed");
+    eprintln!(
+        "[SECURITY WARNING SEC-08] bls_node is running with deterministic --dkg-seed={dkg_seed} (TEST HARNESS ONLY — NOT safe for production dealerless deployment)"
+    );
     let ch_hex = parse_arg("--committee-hash", &"11".repeat(32));
     let sid_hex = parse_arg("--session-id", &"aa".repeat(32));
     let committee_hash = hex_decode_32(&ch_hex).expect("committee-hash");

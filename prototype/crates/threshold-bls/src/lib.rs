@@ -15,7 +15,7 @@ pub mod resharing;
 pub use bls12_381;
 pub use election_bridge::{
     build_bls_election_proof, derive_election_seed_from_bls, verify_bls_election_proof,
-    BlsElectionProof, BEACON_ELECTION_SEED_DOMAIN,
+    verify_bls_election_proof_with_root, BlsElectionProof, BEACON_ELECTION_SEED_DOMAIN,
 };
 pub use resharing::{
     apply_resharing_commitments, deal_zero_constant_reshare, group_pk_hash,
@@ -258,10 +258,15 @@ pub fn aggregate_group_public_keys(
     }
     let mut group_pk = G1Projective::identity();
     let mut combined_coeffs = vec![G1Projective::identity(); threshold];
+    let mut seen_dealers = BTreeSet::new();
 
     for c in commits {
         if !qual.contains(&c.dealer_index) {
             continue;
+        }
+        // SEC-01 fix: reject duplicate dealer_index entries.
+        if !seen_dealers.insert(c.dealer_index) {
+            return Err(BlsError::DuplicateShareIndex(c.dealer_index));
         }
         if c.epoch_id != epoch_id || c.committee_hash != committee_hash {
             return Err(BlsError::BindingMismatch);
@@ -276,6 +281,16 @@ pub fn aggregate_group_public_keys(
         for (k, ck) in c.commitments.iter().enumerate() {
             combined_coeffs[k] += ck;
         }
+    }
+
+    // SEC-02 fix: require every index in `qual` to have a matching commitment.
+    if seen_dealers.len() != qual.len() {
+        let missing = qual
+            .difference(&seen_dealers)
+            .next()
+            .copied()
+            .unwrap_or(0);
+        return Err(BlsError::UnknownShareIndex(missing));
     }
 
     let mut pk_shares = BTreeMap::new();
@@ -574,9 +589,14 @@ pub fn verify_bls_certificate(
             needed: expected_threshold,
         });
     }
-    let uniq: BTreeSet<u64> = cert.signer_indices.iter().copied().collect();
-    if uniq.len() != cert.signer_indices.len() {
-        return Err(BlsError::DuplicateShareIndex(0));
+    let mut uniq = BTreeSet::new();
+    for &idx in &cert.signer_indices {
+        if idx == 0 {
+            return Err(BlsError::UnknownShareIndex(0));
+        }
+        if !uniq.insert(idx) {
+            return Err(BlsError::DuplicateShareIndex(idx));
+        }
     }
     let pk_arr: [u8; 48] = cert
         .group_pk_bytes
@@ -601,4 +621,30 @@ pub fn verify_bls_certificate(
         return Err(BlsError::BindingMismatch);
     }
     Ok(())
+}
+
+/// Strict variant of [`verify_bls_certificate`] that additionally verifies every
+/// attributed signer index belongs to `expected_committee_indices` (fixes SEC-04).
+pub fn verify_bls_certificate_for_committee(
+    cert: &BlsSignatureCertificate,
+    expected_group_pk: &G1Projective,
+    expected_epoch: u64,
+    expected_committee_hash: &Digest,
+    expected_session_id: &Digest,
+    expected_threshold: usize,
+    expected_committee_indices: &BTreeSet<u64>,
+) -> Result<(), BlsError> {
+    for &idx in &cert.signer_indices {
+        if !expected_committee_indices.contains(&idx) {
+            return Err(BlsError::UnknownShareIndex(idx));
+        }
+    }
+    verify_bls_certificate(
+        cert,
+        expected_group_pk,
+        expected_epoch,
+        expected_committee_hash,
+        expected_session_id,
+        expected_threshold,
+    )
 }

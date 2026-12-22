@@ -24,6 +24,7 @@ pub struct PeerRegistry {
     active_epoch: u64,
     max_peers: usize,
     authorized_validators: BTreeMap<String, PublicKeyBytes>,
+    validator_operators: BTreeMap<String, String>,
     peers: BTreeMap<PeerId, PeerEntry>,
     active_peer_by_validator: BTreeMap<String, PeerId>,
     revoked_peers: BTreeSet<PeerId>,
@@ -39,6 +40,7 @@ impl PeerRegistry {
             active_epoch,
             max_peers,
             authorized_validators,
+            validator_operators: BTreeMap::new(),
             peers: BTreeMap::new(),
             active_peer_by_validator: BTreeMap::new(),
             revoked_peers: BTreeSet::new(),
@@ -131,9 +133,15 @@ impl PeerRegistry {
         self.peers.get(peer_id).map(|e| e.state)
     }
 
-    /// Eclipse-resistance health check (remediates v0.14 F5): returns true only if
-    /// at least `min_honest_diversity` distinct validators are currently authenticated
-    /// (recommended: `f + 1` so at least one peer is honest under `|Byz| <= f`).
+    /// Register attested operator ownership metadata for a validator (SEC-06 fix).
+    pub fn set_validator_operator(&mut self, validator_id: impl Into<String>, operator_id: impl Into<String>) {
+        self.validator_operators
+            .insert(validator_id.into(), operator_id.into());
+    }
+
+    /// Eclipse-resistance health check based strictly on distinct `validator_id`s.
+    /// Note: by itself, this does NOT detect single-operator ownership of multiple keys.
+    /// Prefer [`Self::eclipse_health_operators`] when operator ownership data is available.
     pub fn eclipse_health(&self, min_honest_diversity: usize) -> bool {
         let count = self
             .peers
@@ -147,5 +155,24 @@ impl PeerRegistry {
             .collect::<BTreeSet<_>>()
             .len();
         count >= min_honest_diversity
+    }
+
+    /// Operator-aware eclipse-resistance health check (fixes SEC-06).
+    /// Fails closed (`false`) if any authenticated validator lacks an operator
+    /// mapping OR if fewer than `min_independent_operators` distinct operators exist.
+    pub fn eclipse_health_operators(&self, min_independent_operators: usize) -> bool {
+        let mut ops = BTreeSet::new();
+        for e in self.peers.values() {
+            if e.state == PeerState::Authenticated
+                && e.epoch_id == self.active_epoch
+                && !self.revoked_peers.contains(&e.peer_id)
+            {
+                let Some(op) = self.validator_operators.get(&e.validator_id) else {
+                    return false; // unattested operator -> fail closed
+                };
+                ops.insert(op.as_str());
+            }
+        }
+        ops.len() >= min_independent_operators
     }
 }

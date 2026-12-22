@@ -151,3 +151,34 @@ pub fn verify_bls_election_proof(
     }
     Ok(())
 }
+
+/// Strict variant of [`verify_bls_election_proof`] that enforces an externally
+/// trusted `expected_eligible_set_root` from finalized consensus state (fixes SEC-05).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_bls_election_proof_with_root(
+    proof: &BlsElectionProof,
+    prev_committee: &CommitteeConfig,
+    expected_target_epoch: u64,
+    expected_eligible_set_root: &Digest,
+    expected_group_pk: &G1Projective,
+    expected_committee_hash: &Digest,
+    expected_dkg_session_id: &Digest,
+    expected_threshold: usize,
+    disqualified: &BTreeSet<String>,
+) -> Result<(), BlsError> {
+    if proof.eligible_set_root != *expected_eligible_set_root
+        || proof.beacon_cert.context.message_hash != *expected_eligible_set_root
+    {
+        return Err(BlsError::BindingMismatch);
+    }
+    verify_bls_election_proof(
+        proof,
+        prev_committee,
+        expected_target_epoch,
+        expected_group_pk,
+        expected_committee_hash,
+        expected_dkg_session_id,
+        expected_threshold,
+        disqualified,
+    )
+}

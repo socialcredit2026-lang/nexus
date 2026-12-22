@@ -171,7 +171,15 @@ pub fn apply_resharing_commitments(
 ) -> Result<(GroupPublicKeys, Digest), BlsError> {
     let mut combined_delta = vec![G1Projective::identity(); old_group.threshold];
     let mut compressed_commits = Vec::with_capacity(dealer_commits.len());
+    let mut seen_dealers = BTreeSet::new();
     for (idx, cvec) in dealer_commits {
+        // SEC-03 fix: reject duplicate dealer_index and unknown dealers outside QUAL.
+        if !old_group.qual_indices.contains(idx) {
+            return Err(BlsError::UnknownShareIndex(*idx));
+        }
+        if !seen_dealers.insert(*idx) {
+            return Err(BlsError::DuplicateShareIndex(*idx));
+        }
         if cvec.len() != old_group.threshold {
             return Err(BlsError::InvalidCommitmentDegree {
                 got: cvec.len(),
@@ -186,6 +194,13 @@ pub fn apply_resharing_commitments(
             combined_delta[k] += ck;
         }
         compressed_commits.push((*idx, cvec.iter().map(encode_g1).collect()));
+    }
+    // SEC-03 fix: require at least `threshold` distinct qualified dealers for resharing.
+    if seen_dealers.len() < old_group.threshold {
+        return Err(BlsError::InsufficientThreshold {
+            got: seen_dealers.len(),
+            needed: old_group.threshold,
+        });
     }
 
     let mut new_pk_shares = BTreeMap::new();
@@ -260,12 +275,39 @@ impl VersionedBlsState {
                 return Err(BlsError::BindingMismatch);
             }
         }
-        // Atomic swap: old share & old session ID are overwritten in one step.
+        // Atomic swap with best-effort volatile erasure of old share (SEC-07 mitigation).
+        let old_share_ptr: *mut Scalar = &mut self.secret_share;
+        unsafe {
+            core::ptr::write_volatile(old_share_ptr, Scalar::from(0u64));
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.share_generation = cert.payload.new_share_generation;
         self.dkg_session_id = cert.payload.new_dkg_session_id;
         self.group = new_group;
         self.secret_share = new_secret_share;
         self.applied_cert = Some(cert.clone());
         Ok(RotationOutcome::Rotated)
+    }
+
+    /// Strict variant of [`Self::apply_rotation_atomic`] that additionally verifies
+    /// `new_secret_share * G1 == new_group.pk_shares[&my_index]` before overwriting
+    /// and zeroizing the old share (fixes SEC-07).
+    pub fn apply_rotation_atomic_checked(
+        &mut self,
+        my_index: u64,
+        cert: &BlsShareRotationCertificate,
+        new_group: GroupPublicKeys,
+        new_secret_share: Scalar,
+        committee_keys: &BTreeMap<String, PublicKeyBytes>,
+    ) -> Result<RotationOutcome, BlsError> {
+        let Some(expected_pk_j) = new_group.pk_shares.get(&my_index) else {
+            return Err(BlsError::UnknownShareIndex(my_index));
+        };
+        if G1Projective::generator() * new_secret_share != *expected_pk_j {
+            return Err(BlsError::InvalidFeldmanShare {
+                share_index: my_index,
+            });
+        }
+        self.apply_rotation_atomic(cert, new_group, new_secret_share, committee_keys)
     }
 }
