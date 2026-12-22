@@ -187,6 +187,30 @@ impl DkgNodeState {
     }
 
     fn lock_and_sign_qual(&mut self, res: DkgSessionResult) -> Result<Vec<DkgWireMsg>, String> {
+        // v0.19.1 hardening: fully verify epoch, committee_hash, qual_hash, and threshold
+        // BEFORE checking or occupying `qual_vote_locks`. An invalid first-seen result
+        // MUST NEVER occupy the lock or block a subsequent valid session result.
+        if res.epoch_id != self.epoch_id || res.committee_hash != self.committee_hash {
+            return Err("invalid QUAL result: epoch or committee_hash mismatch".into());
+        }
+        if res.qual_set.len() < self.threshold {
+            return Err(format!(
+                "invalid QUAL result: |QUAL|={} < threshold={}",
+                res.qual_set.len(),
+                self.threshold
+            ));
+        }
+        let recomputed_qh =
+            admission::compute_qual_hash(&res.qual_set).map_err(|e| e.to_string())?;
+        if recomputed_qh != res.qual_hash {
+            return Err("invalid QUAL result: qual_hash mismatch".into());
+        }
+        for id in &res.qual_set {
+            if !self.committee_keys.contains_key(id) {
+                return Err(format!("invalid QUAL result: unknown member {id}"));
+            }
+        }
+
         let lk = Self::lock_key(res.epoch_id, &res.dkg_session_id);
         let qh_hex = hex_encode(&res.qual_hash);
         if let Some(existing) = self.qual_vote_locks.get(&lk) {

@@ -334,3 +334,87 @@ async fn live_4_process_dkg_quic_all_scenarios_including_a_b_c() {
     assert_eq!(xepoch["ok"], false, "epoch-1 QUAL vote MUST be rejected on epoch-2 node");
     n_e2.kill();
 }
+
+#[tokio::test]
+async fn invalid_first_seen_result_does_not_occupy_lock_or_cert() {
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+    let (vals, keys, ch) = setup_keys();
+
+    let mut n = ManagedDkg {
+        id: "V1".into(),
+        val_seed: 11,
+        epoch: 1,
+        quic_addr: "127.0.0.1:21388".into(),
+        ctl_addr: "127.0.0.1:21488".into(),
+        db_path: tmp.join(format!("nexus_v0191_firstseen_{pid}.db")),
+        cert_hash_hex: String::new(),
+        child: None,
+    };
+    let _ = std::fs::remove_file(&n.db_path);
+    n.spawn();
+    n.wait_ready().await;
+
+    let sid = [0x99u8; 32];
+    let sid_hex = hex::encode(sid);
+    let mut commits = Vec::new();
+    for (i, (id, sk, _)) in vals.iter().enumerate() {
+        let (c, _) = dkg_deal_participant(1, ch, id, sk, &[10 + i as u128, 3, 5], 4).unwrap();
+        commits.push(c);
+    }
+    let valid_res = derive_dkg_qual_result(1, ch, sid, 3, &keys, &commits, &[]).unwrap();
+
+    // 1. Send INVALID qual_hash first -> rejected, lock stays EMPTY.
+    let mut bad_hash = valid_res.clone();
+    bad_hash.qual_hash[0] ^= 0xFF;
+    let r1 = n.ctl(serde_json::json!({"cmd": "vote_qual_explicit", "result": bad_hash})).await;
+    assert_eq!(r1["ok"], false);
+
+    // 2. Send BELOW-THRESHOLD QUAL first -> rejected, lock stays EMPTY.
+    let mut bad_size = valid_res.clone();
+    bad_size.qual_set = ["V1", "V2"].into_iter().map(String::from).collect();
+    bad_size.qual_hash = admission::compute_qual_hash(&bad_size.qual_set).unwrap();
+    let r2 = n.ctl(serde_json::json!({"cmd": "vote_qual_explicit", "result": bad_size})).await;
+    assert_eq!(r2["ok"], false);
+
+    // 3. Send WRONG-EPOCH QUAL first -> rejected, lock stays EMPTY.
+    let mut bad_ep = valid_res.clone();
+    bad_ep.epoch_id = 9;
+    let r3 = n.ctl(serde_json::json!({"cmd": "vote_qual_explicit", "result": bad_ep})).await;
+    assert_eq!(r3["ok"], false);
+
+    // 4. Send FORGED cert (only 2 votes) first -> rejected, finalized_certs stays EMPTY.
+    let forged_cert = DkgQualCertificate {
+        result: valid_res.clone(),
+        quorum_threshold: 3,
+        votes: (0..2)
+            .map(|i| DkgQualVote::sign(&vals[i].0, valid_res.clone(), &vals[i].1).unwrap())
+            .collect(),
+    };
+    let r4 = n.ctl(serde_json::json!({"cmd": "apply_qual_cert", "cert": forged_cert})).await;
+    assert_eq!(r4["ok"], false);
+
+    // Confirm BOTH locks and finalized_certs are completely untouched!
+    let st = n.status().await;
+    assert!(st["data"]["locks"].as_object().unwrap().is_empty());
+    assert!(st["data"]["finalized_certs"].as_object().unwrap().is_empty());
+
+    // 5. Now the VALID result and VALID cert arrive -> accepted cleanly!
+    let r5 = n.ctl(serde_json::json!({"cmd": "vote_qual_explicit", "result": valid_res})).await;
+    assert_eq!(r5["ok"], true);
+    let valid_cert = DkgQualCertificate {
+        result: valid_res.clone(),
+        quorum_threshold: 3,
+        votes: (0..3)
+            .map(|i| DkgQualVote::sign(&vals[i].0, valid_res.clone(), &vals[i].1).unwrap())
+            .collect(),
+    };
+    let r6 = n.ctl(serde_json::json!({"cmd": "apply_qual_cert", "cert": valid_cert})).await;
+    assert_eq!(r6["ok"], true);
+    let st_after = n.status().await;
+    assert_eq!(
+        st_after["data"]["finalized_certs"][&sid_hex].as_str(),
+        Some(hex::encode(valid_res.qual_hash).as_str())
+    );
+    n.kill();
+}
