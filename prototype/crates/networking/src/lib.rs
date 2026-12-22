@@ -56,7 +56,7 @@ pub use identity::{
 pub use inventory::{missing_from_inventory, InventoryMessage, PendingInventory};
 pub use limits::{ConnectionBudget, PeerRateLimiter, ResourceLimits};
 pub use message_id::{MessageId, GOSSIP_MSG_ID_DOMAIN};
-pub use peer::{PeerEntry, PeerRegistry, PeerState};
+pub use peer::{AttestedOperatorRecord, PeerEntry, PeerRegistry, PeerState, OPERATOR_ATTESTATION_DOMAIN};
 pub use peer_scoring::{PeerMisbehavior, PeerScorer};
 pub use peer_store::{PeerStore, PeerStoreSnapshot, PEER_STORE_DOMAIN};
 pub use propagation::PropagationPolicy;

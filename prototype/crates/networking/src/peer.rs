@@ -2,8 +2,73 @@
 
 use crate::error::NetworkError;
 use crate::identity::{PeerId, ValidatorLink};
-use crypto::PublicKeyBytes;
+use canonical_encoding::encode_canonical;
+use crypto::{verify_domain, PublicKeyBytes, SignatureBytes, SigningKey, sign_domain};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const OPERATOR_ATTESTATION_DOMAIN: &str = "NEXUS:OPERATOR_ATTESTATION:v1";
+
+/// Authenticated operator-ownership attestation binding a `validator_id` to a
+/// canonical `operator_entity_key` (NOT a free-form self-declared alias string).
+/// Signed by a trusted attestation authority key (`authority_pk`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttestedOperatorRecord {
+    pub epoch_id: u64,
+    pub validator_id: String,
+    pub operator_entity_key: PublicKeyBytes,
+    pub alias_label: String,
+    pub signature: Vec<u8>,
+}
+
+impl AttestedOperatorRecord {
+    pub fn sign(
+        epoch_id: u64,
+        validator_id: impl Into<String>,
+        operator_entity_key: PublicKeyBytes,
+        alias_label: impl Into<String>,
+        authority_sk: &SigningKey,
+    ) -> Result<Self, NetworkError> {
+        let validator_id = validator_id.into();
+        let alias_label = alias_label.into();
+        let bytes = encode_canonical(&(epoch_id, &validator_id, operator_entity_key, &alias_label))
+            .map_err(|e| NetworkError::Encoding(e.to_string()))?;
+        let signature = sign_domain(authority_sk, OPERATOR_ATTESTATION_DOMAIN, &bytes).to_vec();
+        Ok(Self {
+            epoch_id,
+            validator_id,
+            operator_entity_key,
+            alias_label,
+            signature,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        expected_epoch: u64,
+        authority_pk: &PublicKeyBytes,
+    ) -> Result<(), NetworkError> {
+        if self.epoch_id != expected_epoch {
+            return Err(NetworkError::EpochMismatch {
+                got: self.epoch_id,
+                expected: expected_epoch,
+            });
+        }
+        let bytes = encode_canonical(&(
+            self.epoch_id,
+            &self.validator_id,
+            self.operator_entity_key,
+            &self.alias_label,
+        ))
+        .map_err(|e| NetworkError::Encoding(e.to_string()))?;
+        let sig: SignatureBytes = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| NetworkError::InvalidSignature)?;
+        verify_domain(authority_pk, OPERATOR_ATTESTATION_DOMAIN, &bytes, &sig)
+            .map_err(|_| NetworkError::InvalidSignature)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerState {
@@ -25,6 +90,7 @@ pub struct PeerRegistry {
     max_peers: usize,
     authorized_validators: BTreeMap<String, PublicKeyBytes>,
     validator_operators: BTreeMap<String, String>,
+    attested_operator_keys: BTreeMap<String, PublicKeyBytes>,
     peers: BTreeMap<PeerId, PeerEntry>,
     active_peer_by_validator: BTreeMap<String, PeerId>,
     revoked_peers: BTreeSet<PeerId>,
@@ -41,6 +107,7 @@ impl PeerRegistry {
             max_peers,
             authorized_validators,
             validator_operators: BTreeMap::new(),
+            attested_operator_keys: BTreeMap::new(),
             peers: BTreeMap::new(),
             active_peer_by_validator: BTreeMap::new(),
             revoked_peers: BTreeSet::new(),
@@ -134,9 +201,49 @@ impl PeerRegistry {
     }
 
     /// Register attested operator ownership metadata for a validator (SEC-06 fix).
+    /// Note: self-declared string labels alone cannot prevent aliasing; prefer
+    /// [`Self::register_attested_operator`] for authenticated anti-alias checks.
     pub fn set_validator_operator(&mut self, validator_id: impl Into<String>, operator_id: impl Into<String>) {
         self.validator_operators
             .insert(validator_id.into(), operator_id.into());
+    }
+
+    /// Register an authenticated operator attestation signed by `authority_pk`.
+    /// Rejects self-signed / unauthorized attestations and cross-epoch replays.
+    /// Stores the canonical `operator_entity_key` so distinct alias strings for the
+    /// same real-world entity collapse to ONE operator during diversity checks.
+    pub fn register_attested_operator(
+        &mut self,
+        record: &AttestedOperatorRecord,
+        authority_pk: &PublicKeyBytes,
+    ) -> Result<(), NetworkError> {
+        record.verify(self.active_epoch, authority_pk)?;
+        if !self.authorized_validators.contains_key(&record.validator_id) {
+            return Err(NetworkError::UnauthorizedValidator);
+        }
+        self.attested_operator_keys
+            .insert(record.validator_id.clone(), record.operator_entity_key);
+        Ok(())
+    }
+
+    /// Authenticated anti-alias operator diversity check (SEC-06 hardening).
+    /// Counts distinct `operator_entity_key` values strictly from verified
+    /// [`AttestedOperatorRecord`]s — ignores free-form alias strings and fails
+    /// closed (`false`) if ANY authenticated validator lacks a verified attestation.
+    pub fn eclipse_health_attested_operators(&self, min_independent_operators: usize) -> bool {
+        let mut op_keys = BTreeSet::new();
+        for e in self.peers.values() {
+            if e.state == PeerState::Authenticated
+                && e.epoch_id == self.active_epoch
+                && !self.revoked_peers.contains(&e.peer_id)
+            {
+                let Some(op_key) = self.attested_operator_keys.get(&e.validator_id) else {
+                    return false; // missing authenticated attestation -> fail closed
+                };
+                op_keys.insert(*op_key);
+            }
+        }
+        op_keys.len() >= min_independent_operators
     }
 
     /// Eclipse-resistance health check based strictly on distinct `validator_id`s.
