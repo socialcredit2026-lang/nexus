@@ -15,7 +15,8 @@ pub mod erasure_barrier;
 pub mod resharing;
 pub use bls12_381;
 pub use erasure_barrier::{
-    ErasureAssuranceLevel, ErasureBarrierState, RotationBarrierPhase, ShareErasureAttestation,
+    derive_required_validators_from_committee, ErasureAssuranceLevel, ErasureBarrierState,
+    ExternalHighWaterMark, RotationBarrierPhase, ShareErasureAttestation,
     ShareErasureAttestationPayload, ShareErasureCertificate, ERASURE_POLICY_VERSION_V1,
     SHARE_ERASURE_ATTESTATION_DOMAIN,
 };

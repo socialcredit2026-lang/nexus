@@ -26,12 +26,47 @@ pub const ERASURE_POLICY_VERSION_V1: u32 = 1;
 
 /// Explicit distinction of erasure assurance strength (never conflate software
 /// signatures with cryptographic proof of physical erasure!).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Ordered strictly from weakest to strongest assurance for threshold policy checks.
+/// `FormalModelAssumption` is intentionally excluded from runtime ordering checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErasureAssuranceLevel {
     SoftwareAttestation,
     StorageVerified,
     HsmOrHardwareVerified,
     FormalModelAssumption,
+}
+
+impl ErasureAssuranceLevel {
+    /// Returns true if `self` satisfies the policy's `min_required` assurance level.
+    /// `FormalModelAssumption` NEVER satisfies a real runtime erasure policy.
+    pub fn meets_minimum(self, min_required: Self) -> bool {
+        let rank = |lvl: Self| -> Option<u8> {
+            match lvl {
+                Self::SoftwareAttestation => Some(1),
+                Self::StorageVerified => Some(2),
+                Self::HsmOrHardwareVerified => Some(3),
+                Self::FormalModelAssumption => None,
+            }
+        };
+        match (rank(self), rank(min_required)) {
+            (Some(got), Some(need)) => got >= need,
+            _ => false,
+        }
+    }
+}
+
+/// Derive the canonical `required_validators` set strictly from the authenticated
+/// committee key map so callers cannot shrink it to weaken the erasure barrier.
+pub fn derive_required_validators_from_committee(
+    committee_keys: &BTreeMap<String, PublicKeyBytes>,
+) -> BTreeSet<String> {
+    committee_keys.keys().cloned().collect()
+}
+
+/// Independent high-water mark anchor stored **outside** the SQLite database's
+/// rollback domain (e.g. HSM monotonic counter, remote quorum anchor, or append-only log).
+pub trait ExternalHighWaterMark {
+    fn current_hwm_generation(&self) -> u64;
 }
 
 /// Canonical payload signed by a validator attesting erasure of its `share_generation`.
@@ -310,5 +345,48 @@ impl ErasureBarrierState {
             return Err(BlsError::BindingMismatch);
         }
         Ok(())
+    }
+
+    /// Reject any snapshot whose generation trails an independent [`ExternalHighWaterMark`]
+    /// anchor stored outside the database's rollback domain.
+    pub fn verify_against_external_anchor(
+        snapshot_gen: u64,
+        anchor: &dyn ExternalHighWaterMark,
+    ) -> Result<(), BlsError> {
+        Self::verify_not_rolled_back(snapshot_gen, anchor.current_hwm_generation())
+    }
+
+    /// Verify that `required_validators` matches the FULL authenticated committee set
+    /// (prevents shrinking `required_validators` to obtain an easier certificate).
+    pub fn verify_required_validators_binding(
+        &self,
+        committee_keys: &BTreeMap<String, PublicKeyBytes>,
+    ) -> Result<(), BlsError> {
+        let canonical = derive_required_validators_from_committee(committee_keys);
+        if self.required_validators != canonical {
+            return Err(BlsError::BindingMismatch);
+        }
+        Ok(())
+    }
+
+    /// Strict authorization enforcing ALL four v0.28.1 hardening rules:
+    ///   1. Full committee binding for `required_validators` (no shrinking).
+    ///   2. Explicit minimum [`ErasureAssuranceLevel`] on every attestation.
+    ///   3. Complete verification BEFORE occupying `committed_cert` (invalid certs
+    ///      never block a subsequent valid certificate).
+    ///   4. First-verified-wins against conflicting valid certificates.
+    pub fn authorize_rotation_with_min_assurance(
+        &mut self,
+        cert: ShareErasureCertificate,
+        committee_keys: &BTreeMap<String, PublicKeyBytes>,
+        min_assurance: ErasureAssuranceLevel,
+    ) -> Result<(), BlsError> {
+        self.verify_required_validators_binding(committee_keys)?;
+        for att in &cert.attestations {
+            if !att.payload.assurance_level.meets_minimum(min_assurance) {
+                return Err(BlsError::BindingMismatch);
+            }
+        }
+        self.authorize_rotation_with_certificate(cert, committee_keys)
     }
 }
