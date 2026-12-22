@@ -398,6 +398,73 @@ pub fn bind_quic_endpoint(
     Ok(ep)
 }
 
+/// Bind a mutual-TLS-1.3 QUIC endpoint restricted to an explicit subset of
+/// [`NEXUS_ALLOWED_TLS13_CIPHER_SUITES`]. Rejects empty lists or any suite outside
+/// the NEXUS TLS 1.3 policy.
+pub fn bind_quic_endpoint_with_suites(
+    bind_addr: SocketAddr,
+    local_cert: &QuicPeerCert,
+    allowed_peers: &AllowedCertSet,
+    suites: &[rustls::CipherSuite],
+) -> Result<Endpoint, NetworkError> {
+    if suites.is_empty() {
+        return Err(NetworkError::HandshakeFailed(
+            "TLS cipher suite list must not be empty".into(),
+        ));
+    }
+    for cs in suites {
+        if !NEXUS_ALLOWED_TLS13_CIPHER_SUITES.contains(cs) {
+            return Err(NetworkError::HandshakeFailed(format!(
+                "cipher suite {cs:?} is forbidden by NEXUS TLS 1.3 policy"
+            )));
+        }
+    }
+    let mut provider = (*nexus_crypto_provider()).clone();
+    provider.cipher_suites.retain(|s| suites.contains(&s.suite()));
+    validate_tls_provider_policy_against(&provider, suites)?;
+    let provider = Arc::new(provider);
+
+    let client_verifier = Arc::new(PinnedClientVerifier {
+        allowed: allowed_peers.hashes.clone(),
+        provider: provider.clone(),
+    });
+    let mut tls_srv = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(vec![local_cert.cert_der.clone()], local_cert.key_der.clone_key())
+        .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?;
+    tls_srv.alpn_protocols = vec![NEXUS_QUIC_ALPN.to_vec()];
+    tls_srv.send_tls13_tickets = 0;
+    let server_cfg = ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(tls_srv)
+            .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?,
+    ));
+
+    let server_verifier = Arc::new(PinnedServerVerifier {
+        allowed: allowed_peers.hashes.clone(),
+        provider: provider.clone(),
+    });
+    let mut tls_cli = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(server_verifier)
+        .with_client_auth_cert(vec![local_cert.cert_der.clone()], local_cert.key_der.clone_key())
+        .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?;
+    tls_cli.alpn_protocols = vec![NEXUS_QUIC_ALPN.to_vec()];
+    tls_cli.resumption = rustls::client::Resumption::disabled();
+    let client_cfg = ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls_cli)
+            .map_err(|e| NetworkError::HandshakeFailed(e.to_string()))?,
+    ));
+
+    let mut ep = Endpoint::server(server_cfg, bind_addr)
+        .map_err(|e| NetworkError::Io(e.to_string()))?;
+    ep.set_default_client_config(client_cfg);
+    Ok(ep)
+}
+
 /// Extract the remote peer's verified TLS certificate DER hash from an established QUIC connection.
 pub fn remote_cert_hash(conn: &Connection) -> Result<Digest, NetworkError> {
     let identity = conn

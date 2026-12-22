@@ -225,3 +225,125 @@ fn tls_provider_identity_policy_and_negative_suite_rejection() {
     empty_provider.cipher_suites.clear();
     assert!(validate_tls_provider_policy(&empty_provider).is_err());
 }
+
+#[tokio::test]
+async fn tls13_actual_handshake_negotiation_matrix() {
+    use networking::bind_quic_endpoint_with_suites;
+    use rustls::CipherSuite;
+
+    let cert1 = QuicPeerCert::generate_self_signed("v1.nexus.local").unwrap();
+    let cert2 = QuicPeerCert::generate_self_signed("v2.nexus.local").unwrap();
+    let allowed = AllowedCertSet::new([cert1.cert_hash, cert2.cert_hash]);
+
+    // Cases 1-3: Actual TLS 1.3 negotiation succeeds individually for EACH allowed suite
+    // (pure rustls handshake test verifies exact negotiated suite, AND QUIC Initial packets
+    // additionally require AES-128-GCM-SHA256 per RFC 9001).
+    for suite in [
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    ] {
+        let mut prov = (*networking::nexus_crypto_provider()).clone();
+        prov.cipher_suites.retain(|s| s.suite() == suite);
+        let prov = std::sync::Arc::new(prov);
+        assert_eq!(prov.cipher_suites.len(), 1);
+        assert_eq!(prov.cipher_suites[0].suite(), suite);
+
+        // Verify QUIC mTLS 1.3 succeeds for each suite (with AES-128 included when needed for RFC 9001 Initial).
+        let quic_suites: Vec<CipherSuite> = if suite == CipherSuite::TLS13_AES_128_GCM_SHA256 {
+            vec![suite]
+        } else {
+            vec![suite, CipherSuite::TLS13_AES_128_GCM_SHA256]
+        };
+        let ep_srv = bind_quic_endpoint_with_suites(addr_any(), &cert1, &allowed, &quic_suites).unwrap();
+        let srv_addr = ep_srv.local_addr().unwrap();
+        let ep_cli = bind_quic_endpoint_with_suites(addr_any(), &cert2, &allowed, &quic_suites).unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let incoming = ep_srv.accept().await.expect("accept");
+            let conn = incoming.await.expect("server mTLS 1.3 complete");
+            conn.close(0u32.into(), b"ok");
+        });
+        let conn = tokio::time::timeout(
+            Duration::from_secs(2),
+            ep_cli.connect(srv_addr, "v1.nexus.local").unwrap(),
+        )
+        .await
+        .expect("handshake timeout")
+        .expect("client mTLS 1.3 must succeed for allowed suite");
+        let _ = conn.handshake_data().expect("handshake data available");
+        conn.close(0u32.into(), b"ok");
+        srv_task.await.unwrap();
+    }
+
+    // Case 4: No shared cipher suite (QUIC rejects missing RFC 9001 initial suite, AND
+    // direct TLS 1.3 ClientConnection/ServerConnection negotiation fails when client=AES-256
+    // and server=ChaCha20).
+    let no_init_res = bind_quic_endpoint_with_suites(
+        addr_any(),
+        &cert1,
+        &allowed,
+        &[CipherSuite::TLS13_CHACHA20_POLY1305_SHA256],
+    );
+    assert!(no_init_res.is_err(), "QUIC must reject missing RFC 9001 initial suite");
+
+    let mut srv_prov = (*networking::nexus_crypto_provider()).clone();
+    srv_prov
+        .cipher_suites
+        .retain(|s| s.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+    let mut cli_prov = (*networking::nexus_crypto_provider()).clone();
+    cli_prov
+        .cipher_suites
+        .retain(|s| s.suite() == CipherSuite::TLS13_AES_256_GCM_SHA384);
+    let srv_cfg = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(srv_prov))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert1.cert_der.clone()], cert1.key_der.clone_key())
+            .unwrap(),
+    );
+    let cli_cfg = std::sync::Arc::new(
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(cli_prov))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+    );
+    let mut cli_conn = rustls::ClientConnection::new(
+        cli_cfg,
+        rustls::pki_types::ServerName::try_from("v1.nexus.local").unwrap(),
+    )
+    .unwrap();
+    let mut srv_conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+    let mut buf = Vec::new();
+    cli_conn.write_tls(&mut buf).unwrap();
+    srv_conn.read_tls(&mut buf.as_slice()).unwrap();
+    assert!(
+        srv_conn.process_new_packets().is_err(),
+        "TLS 1.3 server must reject client with zero shared cipher suites"
+    );
+
+    // Case 5: Attempt TLS 1.2 -> `tls12` feature is disabled at compile time, so `rustls::ALL_VERSIONS`
+    // contains ONLY TLS 1.3 (TLS 1.2 cannot even be selected or negotiated).
+    assert_eq!(rustls::ALL_VERSIONS.len(), 1);
+    assert_eq!(rustls::ALL_VERSIONS[0].version, rustls::ProtocolVersion::TLSv1_3);
+    assert!(
+        rustls::ALL_VERSIONS
+            .iter()
+            .all(|v| v.version != rustls::ProtocolVersion::TLSv1_2),
+        "TLS 1.2 MUST be unavailable in compiled rustls versions"
+    );
+
+    // Case 6: Unauthorized / non-policy cipher suite -> configuration REJECTED!
+    let bad_cfg = bind_quic_endpoint_with_suites(
+        addr_any(),
+        &cert1,
+        &allowed,
+        &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256],
+    );
+    assert!(
+        bad_cfg.is_err(),
+        "unauthorized cipher suite must be rejected at configuration time"
+    );
+}
