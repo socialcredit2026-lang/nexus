@@ -1,0 +1,39 @@
+{
+  "schema_version": "nexus-v0.33-audit-verdict/1",
+  "audit_session_id": "<unique-session-id>",
+  "auditor_challenge_hex": "<64-hex-sha256>",
+  "audited_network_id": "<network-id>",
+  "audited_git_commit": "b67c04e",
+  "status": "PENDING_EXTERNAL_INFRASTRUCTURE",
+  "global_verdict": "INCONCLUSIVE",
+  "per_bundle": {
+    "V1": {
+      "bundle_sha256": "<pending>",
+      "checks": { "AUD-01": "PENDING", "AUD-02": "PENDING", "AUD-03": "PENDING", "AUD-04": "PENDING", "AUD-05": "PENDING", "AUD-06": "PENDING", "AUD-07": "PENDING", "AUD-08": "PENDING", "AUD-09": "PENDING", "AUD-10": "PENDING", "AUD-11": "PENDING", "AUD-12": "PENDING" },
+      "rejection_codes": []
+    },
+    "V2": {
+      "bundle_sha256": "<pending>",
+      "checks": { "AUD-01": "PENDING", "AUD-02": "PENDING", "AUD-03": "PENDING", "AUD-04": "PENDING", "AUD-05": "PENDING", "AUD-06": "PENDING", "AUD-07": "PENDING", "AUD-08": "PENDING", "AUD-09": "PENDING", "AUD-10": "PENDING", "AUD-11": "PENDING", "AUD-12": "PENDING" },
+      "rejection_codes": []
+    },
+    "V3": {
+      "bundle_sha256": "<pending>",
+      "checks": { "AUD-01": "PENDING", "AUD-02": "PENDING", "AUD-03": "PENDING", "AUD-04": "PENDING", "AUD-05": "PENDING", "AUD-06": "PENDING", "AUD-07": "PENDING", "AUD-08": "PENDING", "AUD-09": "PENDING", "AUD-10": "PENDING", "AUD-11": "PENDING", "AUD-12": "PENDING" },
+      "rejection_codes": []
+    },
+    "V4": {
+      "bundle_sha256": "<pending>",
+      "checks": { "AUD-01": "PENDING", "AUD-02": "PENDING", "AUD-03": "PENDING", "AUD-04": "PENDING", "AUD-05": "PENDING", "AUD-06": "PENDING", "AUD-07": "PENDING", "AUD-08": "PENDING", "AUD-09": "PENDING", "AUD-10": "PENDING", "AUD-11": "PENDING", "AUD-12": "PENDING" },
+      "rejection_codes": []
+    }
+  },
+  "cross_bundle_checks": {
+    "AUD-13": "PENDING",
+    "AUD-14": "PENDING",
+    "AUD-15": "PENDING",
+    "AUD-16": "PENDING"
+  },
+  "cross_bundle_rejection_codes": [],
+  "auditor_signature_hex": "<128-hex-ed25519-sig-over-canonical-verdict>"
+}
