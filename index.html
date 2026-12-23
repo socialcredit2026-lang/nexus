@@ -523,43 +523,43 @@
       </div>
     </section>
 
-    <!-- Live Prototype Core v0.1 -->
+    <!-- Live Prototype Core v0.33-protocol -->
     <section class="section" id="prototype">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">07 · <span data-i18n="proto_kicker">PROTOTIPO CORE v0.1</span></p>
-          <h2 data-i18n="proto_title">Dalla teoria al codice: Rust, SQLite e cluster BFT a 4 processi</h2>
+          <p class="section-kicker mono">07 · <span data-i18n="proto_kicker">PROTOTIPO CORE v0.33-protocol</span></p>
+          <h2 data-i18n="proto_title">Dalla teoria al codice: Rust, QUIC mTLS 1.3, BLS12-381 e TLA+/TLC</h2>
           <p class="section-desc" data-i18n="proto_desc">
-            Insieme al whitepaper abbiamo realizzato uno scaffold locale pure-Rust (zero token reale, chiavi di test) per verificare firme Ed25519, policy esterne, commit atomico multi-oggetto e regola Safety First su 4 processi OS distinti.
+            Prototipo di ricerca pure-Rust verificato in locale fino a v0.33-protocol (zero token, chiavi di test): consenso BFT multi-processo, beacon threshold BLS12-381 con barriera atomica di erasure (da controesempio TLC EC=12) e kit di audit esterno. Stato deployment multi-host: PENDING_EXTERNAL_INFRASTRUCTURE.
           </p>
         </div>
 
         <div class="triad-grid">
           <article class="card">
-            <div class="card-index mono">CRATE · HTTP/JSON</div>
-            <h3 data-i18n="proto_c1_title">Agent API &amp; Console</h3>
+            <div class="card-index mono">CRATE · THRESHOLD BLS12-381</div>
+            <h3 data-i18n="proto_c1_title">DKG, Beacon &amp; Erasure Barrier</h3>
             <p data-i18n="proto_c1_body">
-              Server locale Axum su 127.0.0.1:8080 con dashboard interattiva su / e rotte tipizzate (/health, /state, /events, /transfer, /verify, /reset).
+              Feldman DKG senza dealer, firme threshold BLS12-381 (3-su-4), resharing proattivo e barriera atomica a 6 stati (ShareErasureCertificate + AnchorStatus anti-rollback).
             </p>
-            <span class="card-tag mono" data-i18n="proto_c1_tag">agent-api · verificato</span>
+            <span class="card-tag mono" data-i18n="proto_c1_tag">threshold-bls · 32/32 test · 0 warning</span>
           </article>
 
           <article class="card">
-            <div class="card-index mono">CRATE · SQLITE WAL</div>
-            <h3 data-i18n="proto_c2_title">Persistenza &amp; Atomicity</h3>
+            <div class="card-index mono">CRATE · QUIC + mTLS 1.3</div>
+            <h3 data-i18n="proto_c2_title">Trasporto &amp; Policy TLS 1.3</h3>
             <p data-i18n="proto_c2_body">
-              Database SQLite bundled (nexus_core.db) con commit atomico BEGIN IMMEDIATE: addebito su wallet:agent-A, accredito su B/C, QC e lock persistenti in un'unica transazione.
+              Quattro processi OS indipendenti su QUIC mTLS 1.3 (TLS 1.3 only, feature tls12 disabilitata, ticket disabilitati, policy suite verificata anche sulla negoziazione reale).
             </p>
-            <span class="card-tag mono card-tag--cyan" data-i18n="proto_c2_tag">storage · 7/7 test OK</span>
+            <span class="card-tag mono card-tag--cyan" data-i18n="proto_c2_tag">networking &amp; bls_node · 0 warning</span>
           </article>
 
           <article class="card">
-            <div class="card-index mono">CRATE · MULTI-PROCESS</div>
-            <h3 data-i18n="proto_c3_title">Validatori V1..V4</h3>
+            <div class="card-index mono">FORMAL · TLA+ &amp; AUDIT KIT</div>
+            <h3 data-i18n="proto_c3_title">TLC &amp; Protocollo v0.33</h3>
             <p data-i18n="proto_c3_body">
-              Quattro processi OS indipendenti (porte 9001–9004) con chiavi Ed25519 e lock DB separati, più test automatico di crash, partizione e ripresa.
+              Modelli NexusMobileAdversary e NexusErasureBarrier verificati esaustivamente con TLC (controesempio EC=12 conservato come regressione) e protocollo di audit AUD-01..AUD-16.
             </p>
-            <span class="card-tag mono card-tag--amber" data-i18n="proto_c3_tag">cluster-demo · Safety First</span>
+            <span class="card-tag mono card-tag--amber" data-i18n="proto_c3_tag">v0.33-protocol · pending 4 host reali</span>
           </article>
         </div>
 
@@ -603,13 +603,13 @@
 
           <!-- Verified Results & Quickstart -->
           <div class="panel proto-results">
-            <h3 data-i18n="proto_res_title">Risultati reali verificati (cluster-demo)</h3>
+            <h3 data-i18n="proto_res_title">Evidenze &amp; benchmark reali (--release, locale)</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th data-i18n="proto_th_scenario">Scenario</th>
-                    <th data-i18n="proto_th_votes">Voti</th>
+                    <th data-i18n="proto_th_scenario">Componente / Scenario</th>
+                    <th data-i18n="proto_th_votes">Misura</th>
                     <th data-i18n="proto_th_result">Esito</th>
                   </tr>
                 </thead>
@@ -619,15 +619,13 @@
 
             <div class="proto-cli mt-sm">
               <div class="proto-cli__head">
-                <span class="mono" data-i18n="proto_cli_label">Esegui in locale (PowerShell)</span>
+                <span class="mono" data-i18n="proto_cli_label">Esegui dalla root del repository</span>
                 <button type="button" class="btn-copy mono" id="copy-cli-btn" data-i18n="copy_btn">Copia</button>
               </div>
-              <pre class="code-block"><code id="proto-cli-code">cd prototype
-cargo test --workspace
-cargo run -p agent-api
-# oppure test cluster 4 processi:
-cargo build -p validator-node -p cluster-demo
-cargo run -p cluster-demo</code></pre>
+              <pre class="code-block"><code id="proto-cli-code">cargo test --manifest-path prototype/Cargo.toml --release -p threshold-bls
+cargo test --manifest-path prototype/Cargo.toml --release -p networking
+cargo test --manifest-path prototype/Cargo.toml --release -p validator-node --test v021_live_bls_quic
+cargo test --manifest-path prototype/Cargo.toml --release -p threshold-bls --test perf_benchmark -- --nocapture</code></pre>
             </div>
           </div>
         </div>
