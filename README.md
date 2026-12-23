@@ -47,6 +47,8 @@ NEXUS explores an **event-centric and object-centric** decentralized architectur
 
 ## Quickstart
 
+Run Cargo commands from the repository root:
+
 ### 1. Run Core Threshold BLS12-381, Erasure Barrier & Security Regressions (`0` warnings)
 ```bash
 cargo test --manifest-path prototype/Cargo.toml --release -p threshold-bls
@@ -73,6 +75,7 @@ Measured single-host Windows baseline (`--release`, excludes WAN latency):
 - **SQLite `WAL` + `synchronous=FULL`:** `batch=1`: `~216 tx/s` | `batch=50`: `~11,131 tx/s` | `batch=200`: `~48,054 tx/s` | `batch=1000`: `~156,971 tx/s`
 
 ### 5. TLA+ Model Checking (`NexusErasureBarrier.tla` / `NexusMobileAdversary.tla`)
+Requires **Java** and `tla2tools.jar` placed in `prototype/formal/tools/tla2tools.jar` (excluded from Git via `.gitignore`):
 ```bash
 cd prototype/formal
 java -XX:+UseParallelGC -cp tools/tla2tools.jar tlc2.TLC -workers 4 -cleanup -deadlock -config NexusErasureBarrier_Safe.cfg NexusErasureBarrier.tla
